@@ -1,0 +1,142 @@
+import 'package:echoread/business/webdav/webdav_ui.dart';
+import 'package:audio_service/audio_service.dart';
+import 'package:easy_localization/easy_localization.dart';
+import 'package:flutter/material.dart';
+
+/// 这一集的名字；没有在播的内容时给一句占位。
+String playerTrackName(MediaItem? item) =>
+    (item?.title.trim().isNotEmpty ?? false) ? item!.title.trim() : 'fallback.no_playing_content'.tr();
+
+/// 书名和作者，拼成一行。
+String playerAlbumLine(MediaItem? item) {
+  final albumName = (item?.album?.trim().isNotEmpty ?? false) ? item!.album!.trim() : 'fallback.unknown_album'.tr();
+  final artist = item?.artist?.trim() ?? '';
+  return artist.isEmpty ? albumName : '$albumName · $artist';
+}
+
+/// 播放页顶部：封面 + 这一集的名字 + 书名/作者。
+///
+/// 整页是深色沉浸式背景（不跟随浅色主题），这里文字固定用白色系。
+/// 封面播放时缓慢地放大缩小（呼吸），暂停时缩小并压暗。
+class PlayerCoverInfoSection extends StatefulWidget {
+  const PlayerCoverInfoSection({
+    super.key,
+    required this.mediaItem,
+    required this.playing,
+    this.coverSide,
+    this.showInfo = true,
+  });
+
+  final MediaItem? mediaItem;
+  final bool playing;
+
+  /// 封面边长上限；不传就占满可用宽度。
+  final double? coverSide;
+
+  /// 封面下面还要不要带歌名和书名（横屏的紧凑排法把它们放到右边，这里就只留封面）。
+  final bool showInfo;
+
+  @override
+  State<PlayerCoverInfoSection> createState() => _PlayerCoverInfoSectionState();
+}
+
+class _PlayerCoverInfoSectionState extends State<PlayerCoverInfoSection>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _breath = AnimationController(vsync: this, duration: const Duration(milliseconds: 3200));
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant PlayerCoverInfoSection oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _sync();
+  }
+
+  void _sync() {
+    if (widget.playing) {
+      if (!_breath.isAnimating) _breath.repeat(reverse: true);
+    } else {
+      _breath.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _breath.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.mediaItem;
+    final trackName = playerTrackName(item);
+    final albumName = (item?.album?.trim().isNotEmpty ?? false) ? item!.album!.trim() : 'fallback.unknown_album'.tr();
+    final coverUrl = item?.artUri?.toString() ?? '';
+
+    final Widget cover = coverUrl.isEmpty
+        ? CoverPlaceholder(label: albumName, iconSize: 76)
+        : Image.network(
+            coverUrl,
+            // WebDAV 上的封面要带认证头才取得到。
+            headers: item?.artHeaders,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => CoverPlaceholder(label: albumName, iconSize: 76),
+          );
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 暂停时缩到 0.9 并压暗，和播放中的状态一眼能分开。
+        ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: widget.coverSide ?? double.infinity),
+          child: AnimatedScale(
+          scale: widget.playing ? 1 : 0.9,
+          duration: const Duration(milliseconds: 320),
+          curve: Curves.easeOutCubic,
+          child: AnimatedOpacity(
+            opacity: widget.playing ? 1 : 0.72,
+            duration: const Duration(milliseconds: 320),
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.985, end: 1.015).animate(
+                CurvedAnimation(parent: _breath, curve: Curves.easeInOut),
+              ),
+              child: Container(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(28),
+                  boxShadow: [
+                    BoxShadow(color: Colors.black.withValues(alpha: 0.5), blurRadius: 44, offset: const Offset(0, 26)),
+                  ],
+                ),
+                child: ClipRRect(borderRadius: BorderRadius.circular(28), child: AspectRatio(aspectRatio: 1, child: cover)),
+              ),
+            ),
+          ),
+        ),
+        ),
+        if (widget.showInfo) ...[
+        const SizedBox(height: 36),
+        Text(
+          trackName,
+          maxLines: 2,
+          textAlign: TextAlign.center,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 21, height: 1.3, fontWeight: FontWeight.w700, color: Colors.white),
+        ),
+        const SizedBox(height: 8),
+        Text(
+          playerAlbumLine(item),
+          maxLines: 1,
+          textAlign: TextAlign.center,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 13.5, color: Colors.white.withValues(alpha: 0.55)),
+        ),
+        ],
+      ],
+    );
+  }
+}

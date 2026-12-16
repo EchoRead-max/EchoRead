@@ -1,0 +1,101 @@
+# 云端构建未签名 IPA（不需要 Apple 开发者账号）。
+# 手动触发：Actions 页面 → iOS build → Run workflow；推送到 master 也会自动构建。
+name: iOS build (unsigned IPA)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+
+jobs:
+  android:
+    # Android 构建独立跑在 Linux 上（便宜且不拖慢 iOS）；挂了不阻塞 iOS 出包。
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.3
+          channel: stable
+          cache: true
+
+      - name: Fetch dependencies
+        env:
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
+        run: flutter pub get --enforce-lockfile
+
+      - name: Analyze
+        run: flutter analyze --no-pub --no-preamble --no-fatal-infos
+
+      - name: Test
+        run: flutter test
+
+      - name: Build APK
+        run: flutter build apk --release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echoread-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: ignore
+          retention-days: 30
+
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.50.3
+          channel: stable
+          cache: true
+
+      - name: Fetch dependencies
+        # 用和本地同一套镜像源 + 强制按 pubspec.lock 解析：
+        # 否则 CI 会重新解析依赖、漂移到没验证过的新版本（dio 5.11 就是这样炸的）。
+        env:
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
+        run: flutter pub get --enforce-lockfile
+
+      - name: i18n check
+        # 双语 key 对齐 + 代码 .tr() 引用存在性，防「加代码忘加翻译」回归。
+        run: dart run tool/check_i18n.dart
+
+      - name: Analyze
+        run: flutter analyze --no-pub --no-preamble --no-fatal-infos
+
+      - name: Test
+        run: flutter test
+
+      - name: Build unsigned archive
+        env:
+          PUB_HOSTED_URL: https://pub.flutter-io.cn
+        run: flutter build ipa --release --no-codesign --build-number=$GITHUB_RUN_NUMBER
+
+      - name: Package unsigned IPA
+        # 新版 Flutter 在 --no-codesign 下只产出 .xcarchive、跳过导出 IPA；
+        # 未签名 IPA 的标准做法就是把 Payload/Runner.app 压成 zip。
+        run: |
+          mkdir -p build/ios/ipa/Payload
+          cp -R build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app build/ios/ipa/Payload/
+          (cd build/ios/ipa && zip -qry echoread-unsigned.ipa Payload)
+          ls -lh build/ios/ipa/
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echoread-ipa
+          path: build/ios/ipa/*.ipa
+          if-no-files-found: error
+          retention-days: 30

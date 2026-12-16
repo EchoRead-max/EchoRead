@@ -1,0 +1,255 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:echoread/business/webdav/webdav_network.dart';
+import 'package:echoread/business/webdav/webdav_playback.dart';
+import 'package:echoread/business/webdav/webdav_ui.dart';
+import 'package:echoread/main.dart';
+import 'package:audio_service/audio_service.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' hide Trans;
+import 'package:just_audio/just_audio.dart';
+// 测试要造一个假的音频平台，接口类型来自 just_audio 的传递依赖；不为一个测试改锁文件。
+// ignore: depend_on_referenced_packages
+import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// 回归：just_audio 播完一整本后 `playing` 仍为 true、`play()` 直接返回不重启。
+///
+/// 真机表现：从文件夹视图播完一本书（或一集）后，回书架再点播放没反应——
+/// 新队列装进去了但不出声，播放键还停在「暂停」图标上。
+/// 这里锁两件事：
+/// 1. `WebDavPlayback.play` 在 completed 状态下必须先清零播放态，新队列才会真正开播；
+/// 2. 播放条在 completed 时点播放键要回卷重播，不能走 pause 分支。
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  // 必须在任何代码第一次碰 player 之前换上假平台。
+  final fake = _RecordingJustAudioPlatform();
+  JustAudioPlatform.instance = fake;
+
+  const bookA = '/dav/书一';
+  const bookB = '/dav/书二';
+  const config = WebDavConfig(
+    scheme: 'http',
+    host: '127.0.0.1',
+    port: 1,
+    rootPath: '/dav',
+    username: 'u',
+    password: '',
+    rememberPassword: false,
+  );
+
+  List<WebDavEntry> filesOf(String book) => [
+        WebDavEntry.under(book, '01.mp3', size: 100),
+        WebDavEntry.under(book, '02.mp3', size: 100),
+      ];
+
+  Future<void> settle([int milliseconds = 80]) => Future<void>.delayed(Duration(milliseconds: milliseconds));
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({
+      // 自动缓存/听完清理都关掉：本测试不碰网络与缓存目录。
+      'webdav_auto_cache': false,
+      'webdav_auto_delete_finished': false,
+    });
+    SPUtils.prefs = await SharedPreferences.getInstance();
+    await WebDavNetwork.resetForTesting();
+    await WebDavCacheManager.resetForTesting();
+    WebDavCacheManager.cacheRootOverride = Directory.systemTemp.createTempSync('wdav_replay_test_').path;
+    fake.resetCounters();
+  });
+
+  tearDown(() {
+    final root = WebDavCacheManager.cacheRootOverride;
+    WebDavCacheManager.cacheRootOverride = null;
+    if (root != null) {
+      try {
+        Directory(root).deleteSync(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  test('播完一整本后再载入另一本：新队列必须自己开播，而不是装好却不出声', () async {
+    final first = await WebDavPlayback.play(
+      config: config,
+      bookPath: bookA,
+      bookName: '书一',
+      audioFiles: filesOf(bookA),
+    );
+    expect(first, WebDavPlayResult.ok);
+    await settle();
+    expect(fake.playCalls, 1, reason: '第一本书开播应发出一次 play');
+
+    // 播到末尾：just_audio 的语义是 processingState=completed、playing 仍为 true。
+    fake.emitCompleted();
+    await settle();
+    expect(player.processingState, ProcessingState.completed);
+    expect(player.playing, isTrue, reason: '前置: just_audio 播完后 playing 不会自动变 false');
+
+    final second = await WebDavPlayback.play(
+      config: config,
+      bookPath: bookB,
+      bookName: '书二',
+      audioFiles: filesOf(bookB),
+    );
+    expect(second, WebDavPlayResult.ok);
+    await settle();
+    expect(fake.pauseCalls, greaterThanOrEqualTo(1), reason: '载入前应先清掉 completed 的播放态');
+    expect(fake.playCalls, 2, reason: '播完后载入的新队列必须真正开始播（completed 时 play() 是空操作）');
+  });
+
+  testWidgets('迷你播放条：播完后点播放键回卷重播，而不是只 pause', (tester) async {
+    await tester.runAsync(() async {
+      await player.setAudioSources([
+        AudioSource.uri(
+          Uri.parse('https://example.com/书/01.mp3'),
+          tag: const MediaItem(id: 'ep1', album: '书一', title: '01'),
+        ),
+      ]);
+      unawaited(player.play());
+      // 组件测试的假时钟不会推进真实 Future.delayed，必须用 runAsync 等真实异步。
+      await settle();
+    });
+    fake.emitCompleted();
+    await tester.runAsync(() => settle());
+    expect(player.processingState, ProcessingState.completed);
+    final pauseBefore = fake.pauseCalls;
+    final seekBefore = fake.seekCalls;
+
+    await tester.pumpWidget(GetMaterialApp(
+      home: const Scaffold(body: SizedBox.expand(), bottomNavigationBar: WebDavMiniPlayer()),
+    ));
+    await tester.pump();
+    // 播完后图标应显示「播放」而不是「暂停」，点它就是从头重播。
+    expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget, reason: 'completed 时播放键不应显示为暂停');
+    await tester.tap(find.byIcon(Icons.play_arrow_rounded));
+    await tester.pump();
+    await tester.runAsync(() => settle());
+    await tester.pump();
+
+    expect(fake.pauseCalls, pauseBefore, reason: '播完后点播放键不应走 pause 分支');
+    expect(fake.seekCalls, greaterThan(seekBefore), reason: '应 seek 回起点触发重播');
+  });
+}
+
+// ------------------------------------------------------------------ 假音频平台
+
+class _RecordingJustAudioPlatform extends JustAudioPlatform {
+  int playCalls = 0;
+  int pauseCalls = 0;
+  int seekCalls = 0;
+  int loadCalls = 0;
+  _RecordingPlayer? _current;
+
+  void resetCounters() {
+    playCalls = 0;
+    pauseCalls = 0;
+    seekCalls = 0;
+    loadCalls = 0;
+  }
+
+  void emitCompleted() => _current?.emitCompleted();
+
+  @override
+  Future<AudioPlayerPlatform> init(InitRequest request) async {
+    final playerPlatform = _RecordingPlayer(this, request.id);
+    _current = playerPlatform;
+    return playerPlatform;
+  }
+
+  @override
+  Future<DisposePlayerResponse> disposePlayer(DisposePlayerRequest request) async => DisposePlayerResponse();
+
+  @override
+  Future<DisposeAllPlayersResponse> disposeAllPlayers(DisposeAllPlayersRequest request) async =>
+      DisposeAllPlayersResponse();
+}
+
+class _RecordingPlayer extends AudioPlayerPlatform {
+  _RecordingPlayer(this.platform, super.id);
+
+  static const Duration _duration = Duration(minutes: 20);
+
+  final _RecordingJustAudioPlatform platform;
+  final _events = StreamController<PlaybackEventMessage>.broadcast();
+
+  @override
+  Stream<PlaybackEventMessage> get playbackEventMessageStream => _events.stream;
+
+  void _emit(ProcessingStateMessage state, Duration position, {int? index}) {
+    _events.add(PlaybackEventMessage(
+      processingState: state,
+      updatePosition: position,
+      updateTime: DateTime.now(),
+      bufferedPosition: _duration,
+      icyMetadata: null,
+      duration: _duration,
+      currentIndex: index ?? 0,
+      androidAudioSessionId: null,
+      errorCode: null,
+      errorMessage: null,
+    ));
+  }
+
+  void emitCompleted() => _emit(ProcessingStateMessage.completed, _duration);
+
+  @override
+  Future<LoadResponse> load(LoadRequest request) async {
+    platform.loadCalls++;
+    _emit(ProcessingStateMessage.ready, Duration.zero, index: request.initialIndex);
+    return LoadResponse(duration: _duration);
+  }
+
+  @override
+  Future<PlayResponse> play(PlayRequest request) async {
+    platform.playCalls++;
+    return PlayResponse();
+  }
+
+  @override
+  Future<PauseResponse> pause(PauseRequest request) async {
+    platform.pauseCalls++;
+    return PauseResponse();
+  }
+
+  @override
+  Future<SeekResponse> seek(SeekRequest request) async {
+    platform.seekCalls++;
+    _emit(ProcessingStateMessage.ready, request.position ?? Duration.zero, index: request.index);
+    return SeekResponse();
+  }
+
+  @override
+  Future<SetVolumeResponse> setVolume(SetVolumeRequest request) async => SetVolumeResponse();
+
+  @override
+  Future<SetSpeedResponse> setSpeed(SetSpeedRequest request) async => SetSpeedResponse();
+
+  @override
+  Future<SetPitchResponse> setPitch(SetPitchRequest request) async => SetPitchResponse();
+
+  @override
+  Future<SetSkipSilenceResponse> setSkipSilence(SetSkipSilenceRequest request) async => SetSkipSilenceResponse();
+
+  @override
+  Future<SetLoopModeResponse> setLoopMode(SetLoopModeRequest request) async => SetLoopModeResponse();
+
+  @override
+  Future<SetShuffleModeResponse> setShuffleMode(SetShuffleModeRequest request) async => SetShuffleModeResponse();
+
+  @override
+  Future<SetShuffleOrderResponse> setShuffleOrder(SetShuffleOrderRequest request) async => SetShuffleOrderResponse();
+
+  @override
+  Future<SetAutomaticallyWaitsToMinimizeStallingResponse> setAutomaticallyWaitsToMinimizeStalling(
+    SetAutomaticallyWaitsToMinimizeStallingRequest request,
+  ) async =>
+      SetAutomaticallyWaitsToMinimizeStallingResponse();
+
+  @override
+  Future<DisposeResponse> dispose(DisposeRequest request) async => DisposeResponse();
+}

@@ -1,0 +1,1474 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:echoread/business/utils/app_lifecycle.dart';
+import 'package:echoread/business/utils/log_utils.dart';
+import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/utils/toast_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
+import 'package:echoread/business/webdav/webdav_book_detail_page.dart';
+import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_category_sheet.dart';
+import 'package:echoread/business/webdav/webdav_config_page.dart';
+import 'package:echoread/business/webdav/webdav_folder_browse_page.dart';
+import 'package:echoread/business/webdav/webdav_history_page.dart';
+import 'package:echoread/business/webdav/webdav_listen_ui.dart';
+import 'package:echoread/business/webdav/webdav_metadata.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:echoread/business/webdav/webdav_network.dart';
+import 'package:echoread/business/webdav/webdav_network_ui.dart';
+import 'package:echoread/business/webdav/webdav_playback.dart';
+import 'package:echoread/business/webdav/webdav_settings_root_page.dart';
+import 'package:echoread/business/webdav/webdav_shelf_filter_sheet.dart';
+import 'package:echoread/business/webdav/webdav_shelf_sections.dart';
+import 'package:echoread/business/webdav/webdav_stats_page.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
+import 'package:echoread/business/webdav/webdav_ui.dart';
+import 'package:echoread/business/events/play_status_event.dart';
+import 'package:echoread/business/player/player.dart';
+import 'package:echoread/business/widgets/animated_play_button.dart';
+import 'package:echoread/main.dart';
+import 'package:easy_localization/easy_localization.dart';
+import 'package:easy_refresh/easy_refresh.dart';
+import 'package:flutter/material.dart';
+import 'package:get/get.dart' hide Trans;
+import 'package:just_audio/just_audio.dart' show ProcessingState;
+
+/// WebDAV 书架页（配置过服务器后就是 App 的首页）。
+///
+/// 「书架」：自动发现两级的书——一级目录里有音频就是一本书，否则它的子文件夹各是一本——
+/// 按一级目录分组。扫描结果存在本地，下次打开先显示上次的，再后台增量刷新。
+/// 「文件夹」：目录树逐级浏览。
+class WebDavLibraryPage extends StatefulWidget {
+  const WebDavLibraryPage({super.key});
+
+  @override
+  State<WebDavLibraryPage> createState() => _WebDavLibraryPageState();
+}
+
+class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
+  static const String _keyViewMode = 'webdav_view_mode';
+
+  /// 一级目录超过这个数就不逐个下钻确认。每个目录都要单独发一次请求，经网盘代理一次
+  /// 一两秒，几百个会扫上很久；这种结构直接把一级目录都当书，详情页发现没音频会提示
+  /// 去文件夹视图。
+  static const int _maxDrillDown = 40;
+  static const int _scanConcurrency = 6;
+
+  /// 书格下方两行标题 + 一行副标题 + 细进度条的高度。
+  static const double _tileTextHeight = 74;
+  static const double _tileGap = 14;
+
+  WebDavConfig? _config;
+  late bool _folderView;
+  bool _loading = false;
+  bool _searching = false;
+
+  /// 书架是上次扫描的结果、而且这次没扫下来。只在扫描失败时才亮，
+  /// 启动时「先显示上次的结果、后台重扫」不算。
+  bool _stale = false;
+  bool _restoredFromDisk = false;
+  int _scanDone = 0;
+  int _scanTotal = 0;
+
+  /// 第一次扫描就失败、又没有可显示的书架时的原因。
+  String? _error;
+  List<ShelfBook> _books = const [];
+
+  /// 一级目录 → `book` / `cat`。记住以后，书架每次刷新只需给分类目录发请求。
+  final Map<String, String> _topKinds = {};
+  String _filter = '';
+
+  /// 书架筛选单一状态（状态 + 分类 + 排序）：底部筛选抽屉（T018）改动即
+  /// 时回调到这里，书架刷新不再依赖零散 chips。
+  ShelfFilterState _shelfFilterState = const ShelfFilterState();
+
+  /// 置顶的书（最新收藏的在前），书架最上面单独一个分区。
+  List<String> _favorites = const [];
+
+  /// 上次在文件夹视图停到的目录，切到书架再切回来时还停在那儿。
+  String _folderPath = '/';
+
+  StreamSubscription<PlayStatusEvent>? _statusSub;
+  StreamSubscription<WebDavCacheEvent>? _cacheSub;
+  Timer? _playingTicker;
+  DateTime _lastRefresh = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// 正在列目录、还没进下载队列的书，防止重复点「缓存」。
+  final Set<String> _pendingDownloads = {};
+
+  /// 续听卡片正在备清单的「最新点击胜出」令牌：列目录要等网络，
+  /// 期间用户改点别的书，旧的那次完成后作废（不吞新点击、不发旧 toast）。
+  int _continuingToken = 0;
+
+  // 行数据缓存：build 里不重复读 SharedPreferences + 解析 JSON。
+  final Map<String, WebDavProgress?> _progressCache = {};
+  final Map<String, WebDavMeta?> _metaCache = {};
+  final Map<String, int> _cacheCountMap = {};
+
+  /// 整本都缓存好了的书。
+  final Set<String> _cacheComplete = {};
+  Map<String, String>? _lastPlaying;
+  WebDavProgress? _lastProgress;
+
+  @override
+  void initState() {
+    super.initState();
+    _folderView = SPUtils.prefs?.getString(_keyViewMode) == 'folders';
+    _favorites = WebDavStore.loadFavorites();
+    // 首屏网关保证走到这里时一定已配置过 WebDAV。
+    _config = WebDavStore.loadConfig();
+    _restoreShelf();
+    unawaited(_refreshCacheCounts());
+    unawaited(_scanBooks());
+    _syncPlayingTicker(player.playing);
+    _statusSub = eventBus.on<PlayStatusEvent>().listen((event) {
+      final playing = event.state == PlayButtonState.playing;
+      _syncPlayingTicker(playing);
+      if (!playing) _refreshSoon();
+    });
+    _cacheSub = eventBus.on<WebDavCacheEvent>().listen((event) {
+      if (!mounted) return;
+      if (event.finished) {
+        unawaited(_refreshCacheCounts());
+      } else {
+        setState(() => _cacheCountMap[event.bookPath] = event.done);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _statusSub?.cancel();
+    _cacheSub?.cancel();
+    _playingTicker?.cancel();
+    super.dispose();
+  }
+
+  // ---------------------------------------------------------- 行数据刷新
+
+  /// 播放中每 5 秒、以及每次回到这一页时刷新进度/封面。两秒内不重复刷新。
+  /// 锁屏/切走后界面看不到：后台别再叫醒自己刷新，回来（resumed）时下一拍自动恢复。
+  void _syncPlayingTicker(bool playing) {
+    if (playing) {
+      _playingTicker ??= Timer.periodic(const Duration(seconds: 5), (_) => _refreshSoon());
+    } else {
+      _playingTicker?.cancel();
+      _playingTicker = null;
+    }
+  }
+
+  void _refreshSoon() {
+    if (!mounted) return;
+    if (AppLifecycle.backgrounded) return;
+    if (DateTime.now().difference(_lastRefresh).inSeconds < 2) return;
+    _refreshRowCaches();
+  }
+
+  void _refreshRowCaches() {
+    if (!mounted) return;
+    _lastRefresh = DateTime.now();
+    _progressCache
+      ..clear()
+      ..addAll({for (final book in _books) book.path: WebDavStore.loadProgress(book.path)});
+    _metaCache
+      ..clear()
+      ..addAll({for (final book in _books) book.path: WebDavMetadata.display(book.path, book.name)});
+    final last = WebDavStore.loadLastPlaying();
+    final bookPath = last?['bookPath'];
+    _lastPlaying = last;
+    _lastProgress = bookPath == null ? null : WebDavStore.loadProgress(bookPath);
+    setState(() {});
+  }
+
+  Future<void> _refreshCacheCounts() async {
+    final cached = await WebDavCacheManager.listCachedBooks();
+    if (!mounted) return;
+    // 只统计当前书库名下的缓存；没迁走的旧版平铺目录（scopeKey 为空）照算，
+    // 别的书库的缓存数不串到当前书架的角标上。
+    final config = _config;
+    final scope = config == null ? null : WebDavApi(config).scopeKey;
+    final mine = scope == null
+        ? cached
+        : cached.where((book) => book.scopeKey == null || book.scopeKey == scope).toList();
+    setState(() {
+      _cacheCountMap
+        ..clear()
+        ..addAll({for (final book in mine) book.bookPath: book.fileCount});
+      _cacheComplete
+        ..clear()
+        ..addAll({for (final book in mine) if (book.isComplete) book.bookPath});
+    });
+  }
+
+  // ---------------------------------------------------------- 书架扫描
+
+  void _restoreShelf() {
+    final json = WebDavStore.loadShelf();
+    if (json == null || json.isEmpty) return;
+    try {
+      final decoded = jsonDecode(json);
+      if (decoded is! Map) return;
+      final books = decoded['books'];
+      if (books is! List) return;
+      final restored = <ShelfBook>[];
+      for (final item in books) {
+        final book = ShelfBook.fromJson(item);
+        if (book != null) restored.add(book);
+      }
+      final tops = decoded['top'];
+      if (tops is Map) {
+        tops.forEach((key, value) {
+          if (key is String && value is String) _topKinds[key] = value;
+        });
+      }
+      _books = restored;
+      _restoredFromDisk = restored.isNotEmpty;
+      _refreshRowCaches();
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'restore shelf failed: $e');
+    }
+  }
+
+  Future<void> _scanBooks({bool force = false}) async {
+    final config = _config;
+    if (config == null || _loading) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+      _scanDone = 0;
+      _scanTotal = 0;
+    });
+    try {
+      final api = WebDavApi(config);
+      final root = await WebDavDirCache.list(api, '/', force: force);
+      final topDirs = root.where((entry) => entry.isCollection).toList(growable: false);
+      if (!mounted) return;
+      setState(() => _scanTotal = topDirs.length);
+      final books = <ShelfBook>[];
+      final kinds = <String, String>{};
+
+      if (topDirs.length > _maxDrillDown) {
+        for (final top in topDirs) {
+          books.add(ShelfBook(path: top.hrefPath, name: top.name, section: top.name));
+        }
+      } else {
+        var next = 0;
+        Future<void> worker() async {
+          while (true) {
+            final index = next++;
+            if (index >= topDirs.length) break;
+            final top = topDirs[index];
+            final resolved = await _resolveTop(api, top, force: force);
+            books.addAll(resolved.$1);
+            kinds[top.hrefPath] = resolved.$2;
+            if (mounted) setState(() => _scanDone++);
+          }
+        }
+
+        await Future.wait([for (var i = 0; i < _scanConcurrency; i++) worker()]);
+      }
+      books.sort(_compareBooks);
+      if (!mounted) return;
+      setState(() {
+        _books = books;
+        _topKinds
+          ..clear()
+          ..addAll(kinds);
+        _loading = false;
+        _stale = false;
+        _restoredFromDisk = false;
+      });
+      _refreshRowCaches();
+      BookCover.resetFailures();
+      WebDavStore.saveShelf(jsonEncode({
+        'at': DateTime.now().toIso8601String(),
+        'top': kinds,
+        'books': books.map((book) => book.toJson()).toList(),
+      }));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _stale = _restoredFromDisk && _books.isNotEmpty;
+        if (_books.isEmpty) _error = e is WebDavException ? e.message : e.toString();
+      });
+    }
+  }
+
+  /// 弄清一个一级目录是「书」还是「分类」，返回（它下面的书, 类型）。
+  Future<(List<ShelfBook>, String)> _resolveTop(
+    WebDavApi api,
+    WebDavEntry top, {
+    required bool force,
+  }) async {
+    final known = _topKinds[top.hrefPath];
+    // 上次确认是书的不再列目录：书架每次刷新只给分类目录发请求。
+    if (known == 'book' && !force) return (_booksOf(top, [top]), 'book');
+    try {
+      final children = await WebDavDirCache.list(api, top.hrefPath, force: force);
+      if (children.any(WebDavPlayback.isAudioEntry)) return (_booksOf(top, [top]), 'book');
+      return (_booksOf(top, children.where((child) => child.isCollection)), 'cat');
+    } on WebDavException {
+      // 这个目录这次列不出来：沿用上次的判定和上次扫到的书，不让一个分类拖垮整个书架。
+      final previous = [
+        for (final book in _books)
+          if (book.section == top.name && book.path != top.hrefPath) book,
+      ];
+      if (known == 'cat' || (known == null && previous.isNotEmpty)) return (previous, 'cat');
+      return (_booksOf(top, [top]), 'book');
+    }
+  }
+
+  static List<ShelfBook> _booksOf(WebDavEntry top, Iterable<WebDavEntry> entries) {
+    return [
+      for (final entry in entries) ShelfBook(path: entry.hrefPath, name: entry.name, section: top.name),
+    ];
+  }
+
+  static int _compareBooks(ShelfBook a, ShelfBook b) {
+    final bySection = WebDavApi.compareNatural(a.section, b.section);
+    return bySection != 0 ? bySection : WebDavApi.compareNatural(a.name, b.name);
+  }
+
+  // ---------------------------------------------------------- 过滤 / 排序
+
+  /// 搜索才走平铺结果区；筛选抽屉的状态/分类/排序留在分节书架内生效（T021）。
+  bool get _isSearching => _filter.trim().isNotEmpty;
+
+  String _titleOf(ShelfBook book) {
+    final title = _metaCache[book.path]?.title ?? '';
+    return title.isNotEmpty ? title : book.name;
+  }
+
+  List<ShelfBook> _filtered() {
+    final keyword = _filter.trim().toLowerCase();
+    var list = _books;
+    if (keyword.isNotEmpty) {
+      list = [
+        for (final book in _books)
+          if (_matches(book, keyword)) book,
+      ];
+    }
+    // 状态/分类筛选与搜索 AND 叠加：统一走 T002 的纯函数，查表回调注入
+    // 行缓存，口径与分节书架（T020）保持一致。
+    list = [
+      for (final book in list)
+        if (shelfFilterMatches(
+          book,
+          _shelfFilterState,
+          progressOf: (path) => _progressCache[path],
+          offlineOf: (path) => _cacheComplete.contains(path),
+          categoryOf: WebDavStore.categoryOf,
+        ))
+          book,
+    ];
+    if (_shelfFilterState.sortByRecent) {
+      list = [...list]..sort((a, b) => _lastPlayedTs(b) - _lastPlayedTs(a));
+    }
+    return list;
+  }
+
+  bool _matches(ShelfBook book, String keyword) {
+    if (book.name.toLowerCase().contains(keyword)) return true;
+    final meta = _metaCache[book.path];
+    return (meta?.title ?? '').toLowerCase().contains(keyword) ||
+        (meta?.author ?? '').toLowerCase().contains(keyword);
+  }
+
+  int _lastPlayedTs(ShelfBook book) {
+    return DateTime.tryParse(_progressCache[book.path]?.updatedAt ?? '')?.millisecondsSinceEpoch ?? 0;
+  }
+
+  // ---------------------------------------------------------- 重复书
+
+  /// 认出来「书名+作者」相同的不止一份的书：key → 这几份书。
+  /// 路径不同但书是同一本（换过源、整理过两版）的书架常见这样。
+  // ---------------------------------------------------------- 操作
+
+  Future<void> _push(Widget page) async {
+    await Get.to<void>(() => page);
+    _refreshRowCaches();
+    unawaited(_refreshCacheCounts());
+  }
+
+  void _openHistory() {
+    final config = _config;
+    if (config == null) return;
+    unawaited(Get.to<void>(() => WebDavHistoryPage(config: config)));
+  }
+
+  Future<void> _openSettings() async {
+    final previousConfig = _config;
+    final previousScope = previousConfig == null ? null : WebDavApi(previousConfig).scopeKey;
+    // 设置根页：服务器连接等各子页都从这里进，返回后统一核对配置/作用域。
+    await Get.to<void>(() => const WebDavSettingsPage());
+    if (!mounted) return;
+    _config = WebDavStore.loadConfig();
+    if (_config == null) {
+      // 解除了 WebDAV 配置：首屏网关会自动切到 WebDAV 配置页（不需要登录页）。
+      if (Navigator.of(context).canPop()) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+      return;
+    }
+    if (previousScope != WebDavApi(_config!).scopeKey) {
+      // 服务器、根路径或账号变了：目录缓存和旧书架都不能用了。
+      WebDavDirCache.clear();
+      _topKinds.clear();
+      _folderPath = '/';
+      setState(() {
+        _books = const [];
+        _stale = false;
+        _restoredFromDisk = false;
+      });
+    }
+    unawaited(_scanBooks(force: true));
+  }
+
+  Future<void> _openBook(ShelfBook book) async {
+    final config = _config;
+    if (config == null) return;
+    await _push(WebDavBookDetailPage(config: config, bookPath: book.path, bookName: book.name));
+  }
+
+  /// 继续收听某本书：已经在播放器里就直接播，否则备好清单重新载入。
+  /// 继续收听行（T016）的播放钮也走这里，续播口径与旧版大卡一致。
+  ///
+  /// 换书互斥用「最新点击胜出」：列清单要几秒到几十秒，期间用户改点别的书
+  /// 是常见操作——旧的那次完成后直接作废（不发 toast、不进播放页），
+  /// 不能像旧版那样直接吞掉新点击（表现为「点不动、播放不了」）。
+  Future<void> _continueBook(String bookPath, String bookName) async {
+    final config = _config;
+    if (config == null || bookPath.isEmpty) return;
+    final token = ++_continuingToken;
+    try {
+      final loaded = WebDavPlayback.nowPlaying();
+      // 出错后的队列是空的（空闲态），不能直接 play，要走下面重新载入。
+      if (loaded != null && loaded.bookPath == bookPath && player.processingState != ProcessingState.idle) {
+        // 播到末尾（completed）时 play() 是空操作：回卷到开头重播。
+        if (player.processingState == ProcessingState.completed) {
+          await WebDavPlayback.replayFromStart();
+        } else {
+          if (WebDavStore.loadProgress(bookPath)?.isFinished == true) {
+            await WebDavPlayback.seekTo(0);
+          }
+          unawaited(player.play());
+        }
+        if (!mounted || token != _continuingToken) return;
+        await _push(const Player());
+        return;
+      }
+      final prepared = await WebDavPlayback.prepareResume(config, bookPath);
+      if (!mounted || token != _continuingToken) return;
+      if (prepared.files.isEmpty) {
+        ToastUtils.showError(context, 'webdav.no_audio'.tr());
+        return;
+      }
+      // 移动网络下、这本书还有没缓存的集：先问一句再放。
+      if (!await confirmCellularPlayback(context, uncached: prepared.files.length - prepared.cachedCount)) return;
+      if (token != _continuingToken) return;
+      final result = await WebDavPlayback.play(
+        config: config,
+        bookPath: bookPath,
+        bookName: bookName,
+        audioFiles: prepared.files,
+        resume: true,
+        partialList: prepared.partial,
+      );
+      if (token != _continuingToken) return;
+      // 失败不能静默：加载出错（404/解码失败/超时）要让用户看见并知道可重试。
+      if (result == WebDavPlayResult.failed) {
+        if (mounted) ToastUtils.showError(context, 'webdav.play_failed'.tr());
+        return;
+      }
+      if (result != WebDavPlayResult.ok || !mounted) return;
+      _refreshRowCaches();
+      await _push(const Player());
+    } catch (e) {
+      if (!mounted || token != _continuingToken) return;
+      ToastUtils.showError(context, e is WebDavException ? e.message : 'webdav.play_failed'.tr());
+    }
+  }
+
+  /// 睡眠定时停下来的那一次：回到定时开始的地方重听。
+  Future<void> _backToSleepStart() async {
+    final ok = await WebDavPlayback.restartFromSleepStop();
+    if (!ok) {
+      if (mounted) ToastUtils.showError(context, 'webdav.play_failed'.tr());
+      return;
+    }
+    if (!mounted) return;
+    _refreshRowCaches();
+    await _push(const Player());
+  }
+
+  Future<void> _downloadBook(ShelfBook book) async {
+    final config = _config;
+    if (config == null || _pendingDownloads.contains(book.path)) return;
+    if (WebDavCacheManager.isDownloading(book.path, scopeKey: WebDavApi(config).scopeKey)) return;
+    setState(() => _pendingDownloads.add(book.path));
+    try {
+      // 整本书的清单（多碟、上下册的书会把子文件夹连起来），不是只看第一层。
+      // 15 秒预算对大部头根本不够（CD2 代理一次 PROPFIND 要 1-2 秒 × 几十个
+      // 子目录），总在「缓存整本」时误报失败——换书同理，统一用 60 秒天花板。
+      final playlist =
+          await WebDavPlayback.listBookPlaylist(config, book.path).timeout(WebDavPlayback.listBookTimeout);
+      // 目录太深/太多时清单不完整：缓存整本会把缺的章节当成「已全部缓存」。
+      if (playlist.truncated) {
+        if (mounted) ToastUtils.showError(context, 'webdav.folders_truncated'.tr());
+        return;
+      }
+      if (!mounted) return;
+      if (playlist.isEmpty) {
+        ToastUtils.showError(context, 'webdav.no_audio'.tr());
+        return;
+      }
+      var bytes = 0;
+      var known = true;
+      for (final file in playlist.files) {
+        final length = file.contentLength;
+        if (length == null || length <= 0) {
+          known = false;
+        } else {
+          bytes += length;
+        }
+      }
+      // 移动网络下手动缓存：问一句要用多少流量。
+      if (!await confirmCellularDownload(context, bytes: known ? bytes : null)) return;
+      WebDavCacheManager.downloadBook(
+        config: config,
+        bookPath: book.path,
+        bookName: book.name,
+        files: playlist.files,
+        manual: true,
+      );
+      if (!mounted) return;
+      ToastUtils.showSuccess(context, 'webdav.downloading'.tr());
+    } catch (e) {
+      if (!mounted) return;
+      ToastUtils.showError(context, e is WebDavException ? e.message : 'webdav.play_failed'.tr());
+    } finally {
+      if (mounted) setState(() => _pendingDownloads.remove(book.path));
+    }
+  }
+
+  Future<void> _clearBookCache(ShelfBook book) async {
+    final playingPath = WebDavPlayback.nowPlaying()?.bookPath;
+    if (playingPath == book.path) {
+      await _showPlayingBookWarning();
+      if (!mounted) return;
+    }
+    // 只清当前书库名下的缓存；没配置时按磁盘视角全清。
+    final config = _config;
+    final ok = await WebDavCacheManager.deleteBook(
+      book.path,
+      scopeKey: config == null ? null : WebDavApi(config).scopeKey,
+    );
+    if (!mounted) return;
+    if (ok) {
+      ToastUtils.showSuccess(context, 'webdav.deleted'.tr());
+    } else {
+      ToastUtils.showError(context, 'webdav.delete_failed'.tr());
+    }
+    await _refreshCacheCounts();
+  }
+
+  /// 正在播放的书清了缓存，之后切到没缓存的集会失败，先说一声。
+  Future<void> _showPlayingBookWarning() => showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          content: Text('webdav.delete_playing_warning'.tr()),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: Text('webdav.confirm'.tr())),
+          ],
+        ),
+      );
+
+  /// 设标签：逗号/顿号分隔多值，去空白、丢空段；清空输入等于清除标签。
+  Future<void> _showTagDialog(ShelfBook book) async {
+    final controller = TextEditingController(text: WebDavStore.tagsOf(book.path).join(', '));
+    final String? input;
+    try {
+      input = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text('webdav.tag_set'.tr()),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            textInputAction: TextInputAction.done,
+            cursorColor: Theme.of(dialogContext).colorScheme.primary,
+            style: TextStyle(fontSize: 14.5, color: AppUi.textPrimary(dialogContext)),
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: 'webdav.tag_hint'.tr(),
+              hintStyle: TextStyle(color: AppUi.textTertiary(dialogContext)),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: Text('webdav.cancel'.tr())),
+            TextButton(onPressed: () => Navigator.of(dialogContext).pop(controller.text), child: Text('webdav.confirm'.tr())),
+          ],
+        ),
+      );
+    } finally {
+      controller.dispose();
+    }
+    if (input == null || !mounted) return; // 取消
+    final tags = [
+      for (final part in input.split(RegExp(r'[,，、]')))
+        if (part.trim().isNotEmpty) part.trim(),
+    ];
+    WebDavStore.setBookTags(book.path, tags);
+    setState(() {});
+  }
+
+  Future<void> _showBookActions(ShelfBook book) async {
+    final config = _config;
+    if (config == null) return;
+    final downloading = _pendingDownloads.contains(book.path) ||
+        WebDavCacheManager.isDownloading(book.path, scopeKey: WebDavApi(config).scopeKey);
+    await showAppActionSheet(
+      context,
+      title: _titleOf(book),
+      actions: [
+        AppSheetAction(icon: Icons.menu_book_outlined, label: 'webdav.open_detail'.tr(), onTap: () => _openBook(book)),
+        AppSheetAction(
+          icon: _favorites.contains(book.path) ? Icons.star_outline_rounded : Icons.star_rounded,
+          label: _favorites.contains(book.path) ? 'webdav.fav_remove'.tr() : 'webdav.fav_add'.tr(),
+          color: _favorites.contains(book.path) ? null : const Color(0xFFE8A33D),
+          onTap: () {
+            WebDavStore.toggleFavorite(book.path);
+            if (mounted) setState(() => _favorites = WebDavStore.loadFavorites());
+          },
+        ),
+        AppSheetAction(
+          icon: Icons.category_outlined,
+          label: 'webdav.category_set'.tr(),
+          onTap: () => WebDavCategorySheet.show(
+            context,
+            bookPath: book.path,
+            bookName: _titleOf(book),
+            // 分类变了：分类筛选 chip 行和结果列表都要跟着刷新。
+            onChanged: () {
+              if (mounted) setState(() {});
+            },
+          ),
+        ),
+        AppSheetAction(
+          icon: Icons.sell_outlined,
+          label: 'webdav.tag_set'.tr(),
+          onTap: () => _showTagDialog(book),
+        ),
+        if (downloading)
+          AppSheetAction(
+            icon: Icons.close_rounded,
+            label: 'webdav.cancel_download'.tr(),
+            color: AppUi.danger(context),
+            onTap: () {
+              WebDavCacheManager.cancelDownload(book.path, scopeKey: WebDavApi(config).scopeKey);
+              _refreshRowCaches();
+            },
+          )
+        else
+          AppSheetAction(icon: Icons.download_rounded, label: 'webdav.cache_all'.tr(), onTap: () => _downloadBook(book)),
+        if ((_cacheCountMap[book.path] ?? 0) > 0)
+          AppSheetAction(
+            icon: Icons.delete_outline_rounded,
+            label: 'webdav.action_clear_cache'.tr(),
+            color: AppUi.danger(context),
+            onTap: () => _clearBookCache(book),
+          ),
+      ],
+    );
+  }
+
+  void _setFolderView(bool folderView) {
+    setState(() {
+      _folderView = folderView;
+      _searching = false;
+      _filter = '';
+    });
+    SPUtils.prefs?.setString(_keyViewMode, folderView ? 'folders' : 'books');
+  }
+
+  /// 顶部筛选按钮（T019）：零散 chips 收敛成一个入口。无筛选时只显图标；
+  /// 有筛选时展开显示摘要（如「在听 · 玄幻修仙」），点击弹底部筛选抽屉。
+  Widget _buildFilterBar(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    final active = _shelfFilterState.isActive;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AppUi.gutter, 6, AppUi.gutter, 4),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _showFilterSheet,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            decoration: BoxDecoration(
+              color: active ? AppUi.tint(context, primary, 0.12) : AppUi.fillColor(context),
+              borderRadius: BorderRadius.circular(17),
+              border: active ? Border.all(color: primary.withValues(alpha: 0.5)) : null,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.tune_rounded, size: 16, color: active ? primary : AppUi.textTertiary(context)),
+                if (active) ...[
+                  const SizedBox(width: 6),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 260),
+                    child: Text(
+                      _filterSummary(context),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: primary),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 激活筛选摘要：状态 · 分类 · 排序，有哪段拼哪段。
+  String _filterSummary(BuildContext context) {
+    final parts = <String>[];
+    switch (_shelfFilterState.status) {
+      case ShelfFilterStatus.all:
+        break;
+      case ShelfFilterStatus.listening:
+        parts.add('webdav.filter_listening'.tr());
+      case ShelfFilterStatus.finished:
+        parts.add('webdav.filter_finished'.tr());
+      case ShelfFilterStatus.offline:
+        parts.add('webdav.filter_offline'.tr());
+    }
+    if (_shelfFilterState.uncategorizedOnly) {
+      parts.add('webdav.category_uncategorized'.tr());
+    } else if (_shelfFilterState.category != null) {
+      parts.add(WebDavStore.categoryLabel(_shelfFilterState.category!, context));
+    }
+    if (_shelfFilterState.sortByRecent) parts.add('webdav.sort_recent'.tr());
+    return parts.join(' · ');
+  }
+
+  /// 抽屉里的分类选项：预设 + 自定义，「全部 / 未分类」由抽屉自己固定提供。
+  List<ShelfCategoryOption> _categoryOptions(BuildContext context) {
+    return [
+      for (final key in WebDavStore.presetCategoryKeys)
+        ShelfCategoryOption(value: key, label: WebDavStore.categoryLabel(key, context)),
+      for (final name in WebDavStore.loadCustomCategories())
+        ShelfCategoryOption(value: name, label: name),
+    ];
+  }
+
+  Future<void> _showFilterSheet() async {
+    await WebDavShelfFilterSheet.show(
+      context,
+      state: _shelfFilterState,
+      categories: _categoryOptions(context),
+      onChanged: (state) => setState(() => _shelfFilterState = state),
+      onReset: () => setState(() => _shelfFilterState = _shelfFilterState.cleared()),
+    );
+  }
+
+  // ---------------------------------------------------------- 界面
+
+  @override
+  Widget build(BuildContext context) {
+    final config = _config;
+    return Scaffold(
+      backgroundColor: AppUi.pageBackground(context),
+      appBar: _buildAppBar(context),
+      // 配置理论上由首屏网关保证存在; 万一真的空了, 内嵌配置页而不是白屏。
+      body: config == null
+          ? const WebDavConfigPage()
+          : Column(
+              children: [
+                // 没网时网络状态条已经说明了情况，不再叠一条「上次扫描结果」。
+                if (_stale && !WebDavNetwork.isOffline) _buildStaleBanner(context),
+                WebDavNetworkBanner(onRetry: () => _scanBooks(force: true)),
+                // 视图切换条必须常驻：只在书架列表里渲染的话，切到文件夹视图就没了入口。
+                _buildViewSwitch(context),
+                if (!_folderView) _buildFilterBar(context),
+                Expanded(
+                  child: _folderView
+                      ? WebDavFolderBrowsePage(
+                          // 换了服务器就把旧页面整个换掉，不然它还停在上一台服务器的目录上。
+                          key: ValueKey<String>(config.baseUrl),
+                          config: config,
+                          embedded: true,
+                          initialPath: _folderPath,
+                          onPathChanged: (path) => _folderPath = path,
+                        )
+                      : _buildShelf(context),
+                ),
+              ],
+            ),
+      bottomNavigationBar: const WebDavMiniPlayer(),
+    );
+  }
+
+  PreferredSizeWidget _buildAppBar(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return AppBar(
+      backgroundColor: AppUi.pageBackground(context),
+      surfaceTintColor: Colors.transparent,
+      elevation: 0,
+      scrolledUnderElevation: 0,
+      titleSpacing: AppUi.gutter,
+      title: _searching
+          ? TextField(
+              autofocus: true,
+              textInputAction: TextInputAction.search,
+              onChanged: (value) => setState(() => _filter = value),
+              cursorColor: primary,
+              style: TextStyle(fontSize: 15, color: AppUi.textPrimary(context)),
+              decoration: InputDecoration(
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                hintText: 'webdav.search_hint'.tr(),
+                hintStyle: TextStyle(color: AppUi.textTertiary(context)),
+                border: InputBorder.none,
+              ),
+            )
+          : Text(
+              'webdav.title'.tr(),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+            ),
+      actions: [
+        if (_searching)
+          IconButton(
+            tooltip: 'webdav.cancel'.tr(),
+            icon: Icon(Icons.close_rounded, color: AppUi.textSecondary(context)),
+            onPressed: () => setState(() {
+              _searching = false;
+              _filter = '';
+            }),
+          )
+        else ...[
+          IconButton(
+            tooltip: 'webdav.search_hint'.tr(),
+            style: IconButton.styleFrom(backgroundColor: AppUi.tint(context, primary)),
+            icon: Icon(Icons.search_rounded, color: AppUi.textPrimary(context)),
+            onPressed: () => setState(() => _searching = true),
+          ),
+          IconButton(
+            tooltip: 'webdav.history_title'.tr(),
+            style: IconButton.styleFrom(backgroundColor: Colors.transparent),
+            icon: Icon(Icons.history_rounded, color: AppUi.textPrimary(context)),
+            onPressed: _openHistory,
+          ),
+          IconButton(
+            tooltip: 'webdav.stats_title'.tr(),
+            style: IconButton.styleFrom(backgroundColor: Colors.transparent),
+            icon: Icon(Icons.insights_rounded, color: AppUi.textPrimary(context)),
+            onPressed: () => Get.to<void>(() => const WebDavStatsPage()),
+          ),
+          IconButton(
+            tooltip: 'webdav.config_title'.tr(),
+            style: IconButton.styleFrom(backgroundColor: Colors.transparent),
+            icon: Icon(Icons.settings_rounded, color: AppUi.textPrimary(context)),
+            onPressed: _openSettings,
+          ),
+        ],
+        const SizedBox(width: 6),
+      ],
+      bottom: _loading
+          ? const PreferredSize(
+              preferredSize: Size.fromHeight(2),
+              child: LinearProgressIndicator(minHeight: 2, backgroundColor: Colors.transparent),
+            )
+          : null,
+    );
+  }
+
+  Widget _buildStaleBanner(BuildContext context) {
+    final color = AppUi.warning(context);
+    return Material(
+      color: AppUi.tint(context, color, 0.16),
+      child: Padding(
+        padding: const EdgeInsets.only(left: 16),
+        child: Row(
+          children: [
+            Icon(Icons.cloud_off_outlined, size: 16, color: color),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'webdav.offline_stale'.tr(),
+                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: color),
+              ),
+            ),
+            TextButton(
+              onPressed: () => _scanBooks(force: true),
+              child: Text('webdav.retry'.tr(), style: TextStyle(fontWeight: FontWeight.w600, color: color)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildShelf(BuildContext context) {
+    if (_books.isEmpty) {
+      return _loading
+          ? Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(
+                    width: 120,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.all(Radius.circular(3)),
+                      child: LinearProgressIndicator(minHeight: 5),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    _scanTotal > 0
+                        ? '${'webdav.scanning'.tr()} $_scanDone/$_scanTotal'
+                        : 'webdav.scanning'.tr(),
+                    style: TextStyle(fontSize: 13, color: AppUi.textSecondary(context)),
+                  ),
+                ],
+              ),
+            )
+          : AppStateView(
+              icon: Icons.cloud_off_outlined,
+              message: _error ?? 'webdav.empty_books'.tr(),
+              actionLabel: 'webdav.retry'.tr(),
+              onAction: () => _scanBooks(force: true),
+            );
+    }
+    return EasyRefresh(
+      onRefresh: () => _scanBooks(force: true),
+      child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: _isSearching ? _buildResultSlivers(context) : _buildShelfSlivers(context),
+      ),
+    );
+  }
+
+  List<Widget> _buildShelfSlivers(BuildContext context) {
+    final favSet = _favorites.toSet();
+    final state = _shelfFilterState;
+    final filterActive = state.isActive;
+    // 筛选同样作用于置顶分区（与旧版平铺结果一致），空了就不渲染这个分区。
+    var pinned = [
+      for (final book in _books)
+        if (favSet.contains(book.path) && (!filterActive || _shelfMatches(book))) book,
+    ];
+    var unpinned = [for (final book in _books) if (!favSet.contains(book.path)) book];
+    if (state.sortByRecent) {
+      // 「按最近收听」在分节书架里重排节内书的顺序（节顺序不变）。
+      pinned = [...pinned]..sort((a, b) => _lastPlayedTs(b) - _lastPlayedTs(a));
+      unpinned = [...unpinned]..sort((a, b) => _lastPlayedTs(b) - _lastPlayedTs(a));
+    }
+    // T020/T021：分节交给 T002 纯函数——筛选在节内生效，空节自动剔除。
+    final sections = groupShelfBySection(
+      unpinned,
+      filter: filterActive ? state : null,
+      progressOf: (path) => _progressCache[path],
+      offlineOf: (path) => _cacheComplete.contains(path),
+      categoryOf: WebDavStore.categoryOf,
+    );
+    final tileWidth = (MediaQuery.sizeOf(context).width - AppUi.gutter * 2 - _tileGap * 2) / 3;
+    final gridDelegate = SliverGridDelegateWithFixedCrossAxisCount(
+      crossAxisCount: 3,
+      mainAxisSpacing: _tileGap,
+      crossAxisSpacing: _tileGap,
+      mainAxisExtent: tileWidth * 4 / 3 + _tileTextHeight,
+    );
+    final slivers = <Widget>[
+      SliverToBoxAdapter(child: _buildContinueRow(context)),
+      SliverToBoxAdapter(child: _buildSleepStopStrip(context)),
+    ];
+    if (pinned.isNotEmpty) {
+      slivers.add(
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(AppUi.gutter, 20, AppUi.gutter, 10),
+            child: AppSectionTitle('webdav.fav_section'.tr(), trailing: '${pinned.length}'),
+          ),
+        ),
+      );
+      slivers.add(SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
+        sliver: SliverGrid.builder(
+          gridDelegate: gridDelegate,
+          itemBuilder: (context, index) => _buildTile(context, pinned[index]),
+          itemCount: pinned.length,
+        ),
+      ));
+    }
+    if (sections.length > 12) {
+      // 每本书自成一级目录的书源（几百本书）：分节标题会把书架拆成
+      // 「一节一本」的长列表——合并成一个 3 列大网格，书名照常显示在书格下方。
+      slivers.add(SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
+        sliver: SliverGrid.builder(
+          gridDelegate: gridDelegate,
+          itemBuilder: (context, index) => _buildTile(context, unpinned[index]),
+          itemCount: unpinned.length,
+        ),
+      ));
+    } else {
+      for (final section in sections) {
+        // 一级目录本身就是一本书时，这个「分类」只有它自己：标题跟着书名走，
+        // 不然上面是文件夹原名、下面是认出来的书名，对不上。
+        final title = section.books.length == 1 && section.books.first.section == section.books.first.name
+            ? _titleOf(section.books.first)
+            : section.section;
+        slivers.add(
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(AppUi.gutter, 20, AppUi.gutter, 10),
+              child: AppSectionTitle(title, trailing: '${section.books.length}'),
+            ),
+          ),
+        );
+        slivers.add(SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
+          sliver: SliverGrid.builder(
+            gridDelegate: gridDelegate,
+            itemBuilder: (context, index) => _buildTile(context, section.books[index]),
+            itemCount: section.books.length,
+          ),
+        ));
+      }
+    }
+    // 筛选把所有节都筛空了：别只剩空白，给一句「没有匹配」。
+    if (filterActive && sections.isEmpty && pinned.isEmpty) {
+      slivers.add(
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 56),
+            child: Center(
+              child: Text('webdav.search_empty'.tr(), style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
+            ),
+          ),
+        ),
+      );
+    }
+    slivers.add(const SliverToBoxAdapter(child: SizedBox(height: 24)));
+    return slivers;
+  }
+
+  /// 置顶分区共用的筛选判断：与分节（groupShelfBySection）同一口径。
+  bool _shelfMatches(ShelfBook book) => shelfFilterMatches(
+        book,
+        _shelfFilterState,
+        progressOf: (path) => _progressCache[path],
+        offlineOf: (path) => _cacheComplete.contains(path),
+        categoryOf: WebDavStore.categoryOf,
+      );
+
+  /// 结果区标题：搜索给条数，筛选片给筛选名，分类筛选给分类名，按最近收听给原来的标题。
+  String _resultTitle(BuildContext context, int count) {
+    if (_filter.trim().isNotEmpty) return 'webdav.search_result_count'.tr(namedArgs: {'n': '$count'});
+    final state = _shelfFilterState;
+    if (state.uncategorizedOnly || state.category != null) {
+      final label = state.uncategorizedOnly
+          ? 'webdav.category_uncategorized'.tr()
+          : WebDavStore.categoryLabel(state.category!, context);
+      return '$label · $count';
+    }
+    final label = switch (state.status) {
+      ShelfFilterStatus.listening => 'webdav.filter_listening'.tr(),
+      ShelfFilterStatus.finished => 'webdav.filter_finished'.tr(),
+      ShelfFilterStatus.offline => 'webdav.filter_offline'.tr(),
+      ShelfFilterStatus.all => state.sortByRecent ? 'webdav.sort_recent'.tr() : '',
+    };
+    return label.isEmpty ? 'webdav.sort_recent'.tr() : '$label · $count';
+  }
+
+  /// 搜索时：所有结果排成纵向网格（筛选条件与搜索 AND 叠加；不分节）。
+  List<Widget> _buildResultSlivers(BuildContext context) {
+    final results = _filtered();
+    final tileWidth = (MediaQuery.sizeOf(context).width - AppUi.gutter * 2 - _tileGap * 2) / 3;
+    return [
+      SliverToBoxAdapter(child: _buildContinueRow(context)),
+      SliverToBoxAdapter(child: _buildSleepStopStrip(context)),
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(AppUi.gutter, 20, AppUi.gutter, 12),
+          child: AppSectionTitle(_resultTitle(context, results.length)),
+        ),
+      ),
+      SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
+        sliver: SliverGrid.builder(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 3,
+            mainAxisSpacing: _tileGap,
+            crossAxisSpacing: _tileGap,
+            mainAxisExtent: tileWidth * 4 / 3 + _tileTextHeight,
+          ),
+          itemCount: results.length,
+          itemBuilder: (context, index) => _buildTile(context, results[index]),
+        ),
+      ),
+      if (results.isEmpty)
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 56),
+            child: Center(
+              child: Text('webdav.search_empty'.tr(), style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
+            ),
+          ),
+        ),
+      const SliverToBoxAdapter(child: SizedBox(height: 24)),
+    ];
+  }
+
+  Widget _buildTile(BuildContext context, ShelfBook book) {
+    final config = _config;
+    final meta = _metaCache[book.path];
+    final progress = _progressCache[book.path];
+    final cachedCount = _cacheCountMap[book.path] ?? 0;
+    final pending = _pendingDownloads.contains(book.path);
+    final downloading = pending ||
+        WebDavCacheManager.isDownloading(book.path, scopeKey: config == null ? null : WebDavApi(config).scopeKey);
+    final author = meta?.author ?? '';
+    final narrator = meta?.narrator ?? '';
+
+    final Widget? status;
+    if (downloading) {
+      status = AppChip(
+        pending ? 'webdav.downloading'.tr() : '${'webdav.cached_count'.tr()} $cachedCount',
+        color: AppUi.warning(context),
+        icon: Icons.downloading_rounded,
+      );
+    } else if (cachedCount > 0) {
+      status = AppChip(
+        _cacheComplete.contains(book.path)
+            ? 'webdav.cache_done'.tr()
+            : '${'webdav.cached_count'.tr()} $cachedCount',
+        color: AppUi.success(context),
+      );
+    } else {
+      status = null;
+    }
+
+    final String subtitle;
+    final double? fraction;
+    if (progress == null) {
+      // 文件夹名里带了演播的话一起显示：「作者 · 演播 XXX」。
+      subtitle = [
+        if (author.isNotEmpty) author,
+        if (narrator.isNotEmpty) '${'webdav.narrator'.tr()} $narrator',
+      ].join(' · ');
+      fraction = null;
+    } else if (progress.isFinished) {
+      // 「x月x日听完 · n 集」：听完时间和当时的整本进度。
+      final finishedAt = DateTime.tryParse(progress.updatedAt);
+      subtitle = [
+        'webdav.finished_at'.tr(namedArgs: {'date': finishedAt == null ? 'webdav.finished'.tr() : monthDayText(finishedAt)}),
+        'webdav.chapter_count'.tr(namedArgs: {'n': '${progress.fileCount}'}),
+      ].join(' · ');
+      fraction = 1;
+    } else {
+      subtitle = '${'webdav.file_short'.tr()} ${_currentIndex(progress) + 1}/${progress.fileCount} · ${AppUi.formatSeconds(progress.positionInFile)}';
+      fraction = progress.fraction;
+    }
+
+    return _BookTile(
+      title: _titleOf(book),
+      subtitle: subtitle,
+      fraction: fraction,
+      status: status,
+      favorite: _favorites.contains(book.path),
+      playing: WebDavPlayback.nowPlaying()?.bookPath == book.path &&
+          player.playing &&
+          player.processingState != ProcessingState.completed,
+      cover: BookCover(
+        bookPath: book.path,
+        config: config,
+        metaCoverUrl: meta?.coverUrl ?? '',
+        label: _titleOf(book),
+        radius: 12,
+        // T017：未听不传（无角标），在听传 fraction（百分比角标），听完传 1（「完」角标）。
+        progressFraction: fraction,
+      ),
+      onTap: () => _openBook(book),
+      onLongPress: () => _showBookActions(book),
+    );
+  }
+
+  /// 进度里的下标是当时播放列表的下标；离线子集列表会越界，显示时夹一下。
+  int _currentIndex(WebDavProgress progress) {
+    final index = progress.fileIndex;
+    if (index < 0) return 0;
+    return index >= progress.fileCount ? math.max(0, progress.fileCount - 1) : index;
+  }
+
+  /// 书架顶部「继续收听」横向卡片行（T016）：在听的书按最近收听排序，
+  /// 最多 10 张；无在听书时整行不占位。数据组装走 T002 纯函数。
+  Widget _buildContinueRow(BuildContext context) {
+    final config = _config;
+    if (config == null) return const SizedBox.shrink();
+    final entries = buildContinueListening(WebDavStore.loadAllProgress(), _books);
+    return ContinueListeningRow(
+      config: config,
+      entries: entries,
+      titleOf: _titleOf,
+      onPlay: (entry) => unawaited(_continueBook(entry.book.path, _titleOf(entry.book))),
+      onOpen: (entry) => unawaited(_openBook(entry.book)),
+    );
+  }
+
+  /// 睡眠定时停在半夜里、还没接着听过：继续收听行下方细条说明停在了几点，
+  /// 并给一个「回到定时开始处」。旧版继续收听大卡上的功能，大卡拆成卡片行
+  /// 后挪到这里，功能不丢。
+  Widget _buildSleepStopStrip(BuildContext context) {
+    final bookPath = _lastPlaying?['bookPath'];
+    if (bookPath == null || bookPath.isEmpty) return const SizedBox.shrink();
+    final progress = _lastProgress;
+    if (progress == null || progress.isFinished) return const SizedBox.shrink();
+    final sleepStop = WebDavPlayback.sleepStopOf(bookPath);
+    if (sleepStop == null) return const SizedBox.shrink();
+    final stoppedAt = sleepStop.stoppedTime;
+    final now = DateTime.now();
+    final stoppedToday = stoppedAt != null &&
+        stoppedAt.year == now.year &&
+        stoppedAt.month == now.month &&
+        stoppedAt.day == now.day;
+    final sleepLine = stoppedAt == null
+        ? 'webdav.sleep_stopped_at'.tr(namedArgs: {'time': ''})
+        : stoppedToday
+            ? 'webdav.sleep_stopped_at'.tr(namedArgs: {
+                'time': '${stoppedAt.hour.toString().padLeft(2, '0')}:${stoppedAt.minute.toString().padLeft(2, '0')}',
+              })
+            : 'webdav.sleep_stopped_on'.tr(namedArgs: {
+                'time': '${stoppedAt.month.toString().padLeft(2, '0')}-${stoppedAt.day.toString().padLeft(2, '0')} '
+                    '${stoppedAt.hour.toString().padLeft(2, '0')}:${stoppedAt.minute.toString().padLeft(2, '0')}',
+              });
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AppUi.gutter, 8, AppUi.gutter, 0),
+      child: AppCard(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Row(
+          children: [
+            Icon(Icons.nights_stay_rounded, size: 16, color: AppUi.textSecondary(context)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                sleepLine,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+              ),
+            ),
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: _backToSleepStart,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                child: Text(
+                  'webdav.back_to_sleep_start'.tr(),
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: Theme.of(context).colorScheme.primary,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildViewSwitch(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AppUi.gutter, 12, AppUi.gutter, 4),
+      child: Container(
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(color: AppUi.fillColor(context), borderRadius: BorderRadius.circular(15)),
+        child: Row(
+          children: [
+            _buildSegment(
+              context,
+              icon: Icons.auto_stories_outlined,
+              label: 'webdav.view_books'.tr(),
+              selected: !_folderView,
+              onTap: () => _setFolderView(false),
+            ),
+            _buildSegment(
+              context,
+              icon: Icons.folder_rounded,
+              label: 'webdav.view_folders'.tr(),
+              selected: _folderView,
+              onTap: () => _setFolderView(true),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSegment(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return Expanded(
+      child: GestureDetector(
+        onTap: onTap,
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 200),
+          padding: const EdgeInsets.symmetric(vertical: 9),
+          decoration: BoxDecoration(
+            color: selected ? AppUi.cardColor(context) : Colors.transparent,
+            borderRadius: BorderRadius.circular(11),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 17, color: selected ? primary : AppUi.textTertiary(context)),
+              const SizedBox(width: 6),
+              // 系统字号调大或译文较长时省略号截断，不让这一格横向溢出。
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    color: selected ? AppUi.textPrimary(context) : AppUi.textTertiary(context),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 书架/搜索结果里的一个书格：封面（带状态角标）+ 标题 + 进度。
+class _BookTile extends StatelessWidget {
+  const _BookTile({
+    required this.title,
+    required this.subtitle,
+    required this.fraction,
+    required this.status,
+    required this.playing,
+    required this.cover,
+    required this.onTap,
+    required this.onLongPress,
+    this.favorite = false,
+  });
+
+  final String title;
+  final String subtitle;
+  final double? fraction;
+  final Widget? status;
+  final bool playing;
+  final Widget cover;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+
+  /// 已置顶：封面上加个星标。
+  final bool favorite;
+
+  @override
+  Widget build(BuildContext context) {
+    final radius = BorderRadius.circular(12);
+    return GestureDetector(
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
+              ),
+              child: ClipRRect(
+                borderRadius: radius,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    cover,
+                    if (favorite)
+                      Positioned(
+                        top: 6,
+                        left: 6,
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.35),
+                            borderRadius: BorderRadius.circular(9),
+                          ),
+                          child: const Icon(Icons.star_rounded, size: 14, color: Color(0xFFFFC53D)),
+                        ),
+                      ),
+                    if (playing)
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const PlayingIndicator(playing: true, color: Colors.white),
+                        ),
+                      ),
+                    ?status,
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 13, height: 1.25, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            subtitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 11.5, color: AppUi.textSecondary(context)),
+          ),
+          if (fraction != null) ...[
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: LinearProgressIndicator(
+                value: fraction,
+                minHeight: 3,
+                color: Theme.of(context).colorScheme.primary,
+                backgroundColor: AppUi.fillColor(context),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}

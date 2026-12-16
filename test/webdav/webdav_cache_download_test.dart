@@ -1,0 +1,681 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
+import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:echoread/business/webdav/webdav_network.dart';
+import 'package:echoread/business/webdav/webdav_prefs.dart';
+import 'package:event_bus/event_bus.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// 缓存下载的端到端测试：在本机起一个真的 HTTP 服务（支持 Range），让缓存管理器
+/// 走真实的网络和真实的磁盘。
+///
+/// 盯着的是这几件事：多文件夹的书按目录结构落盘、顺序和在线一致；断网/离开 Wi-Fi
+/// 时任务不丢、回来后从断点续传；取消、删除、清空都真的生效；清单坏了能按磁盘重建。
+void main() {
+  const book = '/book';
+  const block = 256 * 1024;
+
+  late Directory temp;
+  late EventBus bus;
+  late _FakeDav dav;
+  late WebDavConfig config;
+
+  /// 生成一份确定性的假音频内容，每份互不相同。
+  Uint8List bytes(int length, int seed) =>
+      Uint8List.fromList(List<int>.generate(length, (i) => (i * 31 + seed * 7 + (i >> 8)) & 0xFF));
+
+  Map<String, Uint8List> discBook() => {
+        '$book/CD1/01.mp3': bytes(300 * 1024, 1),
+        '$book/CD1/02.mp3': bytes(200 * 1024, 2),
+        '$book/CD2/01.mp3': bytes(400 * 1024, 3),
+        '$book/CD2/02.mp3': bytes(150 * 1024, 4),
+      };
+
+  List<WebDavEntry> discEntries() => [
+        for (final relPath in ['CD2/02.mp3', 'CD1/02.mp3', 'CD2/01.mp3', 'CD1/01.mp3'])
+          WebDavEntry.under(book, relPath),
+      ];
+
+  Future<Directory> bookDir() async => (await WebDavCacheManager.existingBookDir(book))!;
+
+  /// 等某个书的「任务结束」事件。要在触发下载**之前**调用，免得错过。
+  Completer<WebDavCacheEvent> nextFinished(String bookPath) {
+    final completer = Completer<WebDavCacheEvent>();
+    final sub = bus.on<WebDavCacheEvent>().listen((event) {
+      if (event.bookPath == bookPath && event.finished && !completer.isCompleted) completer.complete(event);
+    });
+    completer.future.whenComplete(() => unawaited(sub.cancel()));
+    return completer;
+  }
+
+  /// 同上，但要等到满足条件的那一次结束事件（同一本书先后两个任务时用）。
+  Completer<WebDavCacheEvent> nextFinishedWhere(String bookPath, bool Function(WebDavCacheEvent) test) {
+    final completer = Completer<WebDavCacheEvent>();
+    final sub = bus.on<WebDavCacheEvent>().listen((event) {
+      if (event.bookPath == bookPath && event.finished && !completer.isCompleted && test(event)) {
+        completer.complete(event);
+      }
+    });
+    completer.future.whenComplete(() => unawaited(sub.cancel()));
+    return completer;
+  }
+
+  Future<void> settle([int milliseconds = 250]) => Future<void>.delayed(Duration(milliseconds: milliseconds));
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    SPUtils.prefs = await SharedPreferences.getInstance();
+    await WebDavNetwork.resetForTesting();
+    await WebDavCacheManager.resetForTesting();
+    WebDavCacheManager.retryDelays = const [Duration(milliseconds: 20), Duration(milliseconds: 20), Duration(milliseconds: 20), Duration(milliseconds: 20)];
+    temp = await Directory.systemTemp.createTemp('wdav_cache_test_');
+    WebDavCacheManager.cacheRootOverride = temp.path;
+    bus = EventBus();
+    WebDavCacheManager.bindEventBus(bus);
+    dav = await _FakeDav.start(discBook());
+    config = WebDavConfig(
+      scheme: WebDavConfig.schemeHttp,
+      host: dav.server.address.address,
+      port: dav.server.port,
+      rootPath: '/',
+      username: 'user',
+      password: 'pass',
+      rememberPassword: true,
+    );
+  });
+
+  tearDown(() async {
+    await WebDavCacheManager.resetForTesting();
+    await WebDavNetwork.resetForTesting();
+    await dav.close();
+    if (await temp.exists()) await temp.delete(recursive: true);
+  });
+
+  test('多碟的书按目录结构落盘，离线重建的顺序和在线一致，同名文件互不覆盖', () async {
+    final entries = discEntries(); // 故意乱序传进去
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: entries, manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+
+    expect(event.done, 4);
+    expect(event.failed, 0);
+
+    final dir = await bookDir();
+    final source = discBook();
+    for (final entry in entries) {
+      final relPath = entry.relPathUnder(book);
+      final file = File(WebDavCacheManager.localFilePath(dir, relPath));
+      expect(await file.exists(), isTrue, reason: relPath);
+      expect(await file.readAsBytes(), source['$book/$relPath'], reason: relPath);
+    }
+
+    final order = ['CD1/01.mp3', 'CD1/02.mp3', 'CD2/01.mp3', 'CD2/02.mp3'];
+    final cached = await WebDavCacheManager.loadCachedEntries(book);
+    expect(cached.map((entry) => entry.relPathUnder(book)), order);
+    expect(cached.map((entry) => entry.hrefPath), [for (final relPath in order) '$book/$relPath']);
+
+    final summary = (await WebDavCacheManager.cacheSummaryOf(book))!;
+    expect(summary.cached, 4);
+    expect(summary.total, 4);
+    expect(summary.isComplete, isTrue);
+
+    final listed = await WebDavCacheManager.listCachedBooks();
+    expect(listed, hasLength(1));
+    expect(listed.single.bookName, 'book');
+    expect(listed.single.fileCount, 4);
+    expect(listed.single.isComplete, isTrue);
+    expect(listed.single.totalBytes, source.values.fold(0, (sum, chunk) => sum + chunk.length));
+  });
+
+  test('断网时任务不丢：显示「等网络」，网络回来后从断点接着传', () async {
+    final data = bytes(1024 * 1024 + 12345, 9);
+    dav.files['$book/a.mp3'] = data;
+    dav.chunkSize = 16 * 1024;
+    dav.hold('$book/a.mp3', afterBytes: 320 * 1024);
+    final entry = WebDavEntry.under(book, 'a.mp3', size: data.length);
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entry], manual: true);
+    await dav.held!.future.timeout(const Duration(seconds: 20));
+    await settle(80); // 让客户端把 socket 里已送达的数据落盘, 残片长度才确定
+
+    // 文件传到一半时断网。
+    WebDavNetwork.status.value = WebDavNetworkType.offline;
+    await settle();
+    expect(done.isCompleted, isFalse);
+    expect(WebDavCacheManager.activeDownloads().single.waiting, WebDavDownloadWait.network);
+
+    final dir = await bookDir();
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part');
+    final partLength = await part.length();
+    expect(partLength, greaterThanOrEqualTo(block));
+
+    dav.release();
+    await settle(100);
+    final requestsBeforeResume = dav.requests.length;
+    WebDavNetwork.status.value = WebDavNetworkType.wifi;
+
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 1);
+    expect(await part.exists(), isFalse);
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+
+    // 续传那一次请求带着 Range，起点是残片截到整块之后的位置。
+    final resumed = dav.requests.skip(requestsBeforeResume).where((line) => line.contains('range'));
+    expect(resumed, hasLength(1));
+    expect(resumed.single, contains('bytes=${partLength - partLength % block}-'));
+  });
+
+  test('「仅 Wi-Fi」：移动网络下自动任务排队等 Wi-Fi，手动任务照传', () async {
+    WebDavPrefs.setWifiOnly(true);
+    WebDavNetwork.status.value = WebDavNetworkType.cellular;
+
+    final auto = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: discEntries(), manual: false);
+    await settle();
+    expect(dav.requests, isEmpty);
+    expect(WebDavCacheManager.activeDownloads().single.waiting, WebDavDownloadWait.wifi);
+
+    // 用户自己点的缓存不受「仅 Wi-Fi」限制。
+    dav.files['/manual/m.mp3'] = bytes(64 * 1024, 5);
+    final manual = nextFinished('/manual');
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: '/manual',
+      bookName: 'manual',
+      files: [WebDavEntry.under('/manual', 'm.mp3')],
+      manual: true,
+    );
+    final manualEvent = await manual.future.timeout(const Duration(seconds: 30));
+    expect(manualEvent.done, 1);
+    expect(WebDavCacheManager.activeDownloads().single.waiting, WebDavDownloadWait.wifi);
+
+    // 回到 Wi-Fi：自动任务自己接着传，不用再点一次。
+    WebDavNetwork.status.value = WebDavNetworkType.wifi;
+    final event = await auto.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 4);
+  });
+
+  test('取消：停下来、残片留着，下次从残片接着传', () async {
+    final data = bytes(1024 * 1024 + 777, 6);
+    final small = bytes(40 * 1024, 7);
+    dav.files['$book/a.mp3'] = data;
+    dav.files['$book/b.mp3'] = small;
+    dav.chunkSize = 16 * 1024;
+    dav.hold('$book/a.mp3', afterBytes: 400 * 1024);
+    final files = [WebDavEntry.under(book, 'a.mp3'), WebDavEntry.under(book, 'b.mp3')];
+
+    final first = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: files, manual: true);
+    await dav.held!.future.timeout(const Duration(seconds: 20));
+    await settle(80); // 让客户端追平已发送的数据, 残片长度才确定
+    WebDavCacheManager.cancelDownload(book);
+    final cancelled = await first.future.timeout(const Duration(seconds: 10));
+    expect(cancelled.done, 0);
+    expect(WebDavCacheManager.activeDownloads(), isEmpty);
+    await settle(100);
+
+    final dir = await bookDir();
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part');
+    expect(await part.exists(), isTrue);
+    final partLength = await part.length();
+    expect(partLength, greaterThanOrEqualTo(block));
+    // 第一集没传完，不会跳过去传第二集。
+    expect(dav.requests.where((line) => line.contains('b.mp3')), isEmpty);
+    expect(await WebDavCacheManager.listCachedBooks(), hasLength(1));
+    expect((await WebDavCacheManager.listCachedBooks()).single.fileCount, 0);
+
+    dav.release();
+    await settle(100);
+    final before = dav.requests.length;
+    final second = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: files, manual: true);
+    final event = await second.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 2);
+    expect(await part.exists(), isFalse);
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'b.mp3')).readAsBytes(), small);
+    final resumed = dav.requests.skip(before).where((line) => line.contains('a.mp3') && line.contains('range'));
+    expect(resumed, hasLength(1));
+    expect(resumed.single, contains('bytes=${partLength - partLength % block}-'));
+  });
+
+  test('下载中删除这本书：先等传输真正停下，再把目录删干净', () async {
+    final data = bytes(1024 * 1024, 8);
+    dav.files['$book/a.mp3'] = data;
+    dav.chunkSize = 16 * 1024;
+    dav.hold('$book/a.mp3', afterBytes: 300 * 1024);
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: [WebDavEntry.under(book, 'a.mp3')],
+      manual: true,
+    );
+    await dav.held!.future.timeout(const Duration(seconds: 20));
+
+    expect(await WebDavCacheManager.deleteBook(book), isTrue);
+    await done.future.timeout(const Duration(seconds: 10));
+    expect(await WebDavCacheManager.existingBookDir(book), isNull);
+    expect(WebDavCacheManager.activeDownloads(), isEmpty);
+
+    // 删完之后不会再有新的请求冒出来（否则目录又会被建回来）。
+    dav.release();
+    await settle(400);
+    expect(await WebDavCacheManager.existingBookDir(book), isNull);
+  });
+
+  test('取消后马上重新缓存：新任务照常跑，不会被旧的取消标记误伤', () async {
+    final data = bytes(512 * 1024, 10);
+    dav.files['$book/a.mp3'] = data;
+    dav.chunkSize = 8 * 1024;
+    dav.hold('$book/a.mp3', afterBytes: 64 * 1024);
+
+    final first = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [WebDavEntry.under(book, 'a.mp3', size: data.length)], manual: true);
+    await dav.held!.future.timeout(const Duration(seconds: 20));
+    WebDavCacheManager.cancelDownload(book);
+    dav.release();
+    // 旧任务收尾时也会发一次结束事件（done 0），所以等的是「真的下完了」的那一次。
+    final second = nextFinishedWhere(book, (event) => event.done == 1);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [WebDavEntry.under(book, 'a.mp3', size: data.length)], manual: true);
+    await first.future.timeout(const Duration(seconds: 10));
+    final event = await second.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 1);
+    final dir = await bookDir();
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+  });
+
+  test('请求已发出、响应头还没回来时取消：不会往已关闭的句柄里写', () async {
+    // CI 慢机器上偶现的竞态，这里钉死在「等响应头」这个窗口上：
+    // 取消时订阅还没建起来（没东西可停），等响应头回来再监听的话，收尾立刻
+    // 关掉句柄而数据还在倾泻 —— 旧代码在这里抛 StreamSink is closed。
+    final data = bytes(512 * 1024, 10);
+    dav.files['$book/a.mp3'] = data;
+    dav.chunkSize = 8 * 1024;
+    dav.holdHeaders();
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: [WebDavEntry.under(book, 'a.mp3', size: data.length)],
+      manual: true,
+    );
+    // 服务器收到了请求但压着响应头：客户端此刻一定停在「等响应头」上。
+    await dav.headersHeld!.future.timeout(const Duration(seconds: 20));
+    await settle(100);
+    WebDavCacheManager.cancelDownload(book);
+    // 响应头这时才回来，紧接着数据全速倾泻。
+    dav.release();
+
+    final event = await done.future.timeout(const Duration(seconds: 10));
+    expect(event.done, 0);
+    await settle(400);
+    // 未捕获的异常会让这个测试直接失败；走到这里说明没有往已关闭的句柄里写。
+    final dir = await bookDir();
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).exists(), isFalse);
+    expect(await File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part').exists(), isFalse);
+    expect(WebDavCacheManager.activeDownloads(), isEmpty);
+  });
+
+  test('清单丢了：按磁盘上的文件重建，顺序不变，而且不重新下载', () async {
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: discEntries(), manual: true);
+    await done.future.timeout(const Duration(seconds: 30));
+
+    final dir = await bookDir();
+    await File('${dir.path}${Platform.pathSeparator}manifest.json').delete();
+    final order = ['CD1/01.mp3', 'CD1/02.mp3', 'CD2/01.mp3', 'CD2/02.mp3'];
+    expect((await WebDavCacheManager.loadCachedEntries(book)).map((entry) => entry.relPathUnder(book)), order);
+    expect((await WebDavCacheManager.cacheSummaryOf(book))?.isComplete, isFalse);
+
+    final requestsBefore = dav.requests.length;
+    final again = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: discEntries(), manual: true);
+    final event = await again.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 4);
+    expect(dav.requests.length, requestsBefore);
+    final summary = (await WebDavCacheManager.cacheSummaryOf(book))!;
+    expect(summary.isComplete, isTrue);
+    expect(summary.total, 4);
+  });
+
+  test('清单里有、磁盘上没有的文件不算数（系统回收了缓存）', () async {
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: discEntries(), manual: true);
+    await done.future.timeout(const Duration(seconds: 30));
+
+    final dir = await bookDir();
+    await File(WebDavCacheManager.localFilePath(dir, 'CD2/01.mp3')).delete();
+    final cached = await WebDavCacheManager.loadCachedEntries(book);
+    expect(cached.map((entry) => entry.relPathUnder(book)), ['CD1/01.mp3', 'CD1/02.mp3', 'CD2/02.mp3']);
+    expect((await WebDavCacheManager.cacheSummaryOf(book))?.cached, 3);
+
+    // 再缓存一次：只把少了的那一个补回来。
+    final before = dav.requests.length;
+    final again = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: discEntries(), manual: true);
+    final event = await again.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 4);
+    expect(dav.requests.skip(before), hasLength(1));
+    expect(dav.requests.skip(before).single, contains('CD2/01.mp3'));
+  });
+
+  test('旧版扁平清单（以文件名为键）照样认得出', () async {
+    final dir = await Directory('${temp.path}${Platform.pathSeparator}webdav_cache'
+            '${Platform.pathSeparator}${WebDavCacheManager.bookDirName(book)}')
+        .create(recursive: true);
+    final first = bytes(1000, 11);
+    final second = bytes(2000, 12);
+    await File(WebDavCacheManager.localFilePath(dir, '01.mp3')).writeAsBytes(first);
+    await File(WebDavCacheManager.localFilePath(dir, '02.mp3')).writeAsBytes(second);
+    await File('${dir.path}${Platform.pathSeparator}manifest.json').writeAsString(jsonEncode({
+      'bookPath': book,
+      'bookName': '旧书',
+      'files': {
+        '01.mp3': {'href': '$book/01.mp3', 'size': 1000},
+        '02.mp3': {'href': '$book/02.mp3', 'size': 2000},
+        // 这一条磁盘上早就没有了。
+        '03.mp3': {'href': '$book/03.mp3', 'size': 3000},
+      },
+    }));
+
+    final cached = await WebDavCacheManager.loadCachedEntries(book);
+    expect(cached.map((entry) => entry.hrefPath), ['$book/01.mp3', '$book/02.mp3']);
+    expect(cached.map((entry) => entry.contentLength), [1000, 2000]);
+    final listed = await WebDavCacheManager.listCachedBooks();
+    expect(listed.single.bookName, '旧书');
+    expect(listed.single.fileCount, 2);
+  });
+
+  test('服务器上没了的文件跳过（4xx），其它的照常', () async {
+    dav.files['$book/a.mp3'] = bytes(10 * 1024, 13);
+    dav.files['$book/c.mp3'] = bytes(10 * 1024, 14);
+    final files = [WebDavEntry.under(book, 'a.mp3'), WebDavEntry.under(book, 'b.mp3'), WebDavEntry.under(book, 'c.mp3')];
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: files, manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 2);
+    expect(event.failed, 1);
+    expect(WebDavCacheManager.activeDownloads(), isEmpty);
+  });
+
+  test('服务器一直 5xx：隔一会儿重试，用完次数就停下，不无限重试', () async {
+    dav.files['$book/a.mp3'] = bytes(10 * 1024, 15);
+    dav.status['$book/a.mp3'] = 503;
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [WebDavEntry.under(book, 'a.mp3')], manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 0);
+    // 第一次 + 4 次重试
+    expect(dav.requests.where((line) => line.contains('a.mp3')), hasLength(5));
+    expect(WebDavCacheManager.activeDownloads(), isEmpty);
+  });
+
+  test('中断重试后的第二轮还在传时删除：删除要等这一轮真的停下，目录不会重新出现', () async {
+    final data = discBook()['$book/CD2/02.mp3']!;
+    // 第一轮：第一个文件就 5xx，任务按中断处理并安排重试。
+    dav.status['$book/CD2/02.mp3'] = 503;
+    // 重试间隔拉长，留出「在第二轮开跑之前布置现场」的时间。
+    WebDavCacheManager.retryDelays = const [Duration(milliseconds: 600)];
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: [WebDavEntry.under(book, 'CD2/02.mp3', size: data.length)],
+      manual: true,
+    );
+    await settle(120);
+    expect(dav.requests, hasLength(1), reason: '前置: 第一轮已经请求过一次');
+
+    // 第二轮马上要开跑：让它的请求压住响应头，卡在「收到请求还没开始收数据」。
+    dav.status.remove('$book/CD2/02.mp3');
+    dav.holdHeaders();
+    await settle(120);
+    await dav.headersHeld!.future.timeout(const Duration(seconds: 20));
+    expect(dav.requests, hasLength(2), reason: '前置: 第二轮的请求已发出并被压住');
+
+    // 这一轮还在传（卡在响应头上）时删缓存。
+    final deleted = Completer<bool>();
+    unawaited(WebDavCacheManager.deleteBook(book).then(
+      (ok) => deleted.complete(ok),
+      onError: (Object e) => deleted.completeError(e),
+    ));
+    await settle(400);
+    // 修复前：任务对象上的「已停」信号是第一轮留下的旧 Completer（早就完成了），
+    // 删除立刻放行，会和还在跑的下载抢同一个目录。修复后：删除等当前这一轮真正停下。
+    expect(deleted.isCompleted, isFalse, reason: '删除必须等第二轮停下');
+    dav.release();
+    expect(await deleted.future.timeout(const Duration(seconds: 10)), isTrue);
+    final dir = Directory('${(await WebDavCacheManager.cacheRoot()).path}'
+        '/${WebDavApi(config).scopeKey}'
+        '/${WebDavCacheManager.bookDirName(book)}');
+    expect(await dir.exists(), isFalse);
+    await settle(100);
+    expect(await dir.exists(), isFalse, reason: '之后也不能重新出现');
+  });
+
+  test('206 的 Content-Range 对不上时不盲拼：扔掉残片从头再下', () async {
+    final data = discBook()['$book/CD2/01.mp3']!; // 400KB
+    final dir = Directory('${(await WebDavCacheManager.cacheRoot()).path}'
+        '/${WebDavApi(config).scopeKey}'
+        '/${WebDavCacheManager.bookDirName(book)}');
+    await dir.create(recursive: true);
+    // 残片按续传粒度对齐（256KB），比目标文件短：会带着 Range 续传。
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'CD2/01.mp3')}.part');
+    await part.parent.create(recursive: true);
+    await part.writeAsBytes(data.sublist(0, 256 * 1024));
+    dav.lieAboutRangeStart = true;
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: [WebDavEntry.under(book, 'CD2/01.mp3', size: data.length)],
+      manual: true,
+    );
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 1);
+    expect(event.failed, 0);
+    // 第一次带着续传起点，发现 Content-Range 对不上后从头再来（不带 Range）。
+    final forFile = dav.requests.where((line) => line.contains('CD2/01.mp3')).toList();
+    expect(forFile, hasLength(2));
+    expect(forFile.first, contains('bytes=${256 * 1024}-'));
+    expect(forFile.last.contains('range'), isFalse, reason: '重新下载不该再带 Range');
+    expect(await part.exists(), isFalse);
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'CD2/01.mp3')).readAsBytes(), data);
+  });
+
+  test('缓存根不可用（建不出目录）：结束事件带失败数，不是 0 失败的「完成」', () async {
+    await WebDavCacheManager.resetForTesting();
+    WebDavCacheManager.bindEventBus(bus);
+    final blocker = File('${temp.path}/blocker');
+    await blocker.writeAsString('x');
+    WebDavCacheManager.cacheRootOverride = blocker.path; // 这个路径是个文件，目录建不出来
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: discEntries(), manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.failed, greaterThan(0), reason: '异常不能报成完整下完');
+    expect(event.done, 0);
+  });
+
+  test('全部取消、清空全部缓存', () async {
+    final data = bytes(1024 * 1024, 16);
+    dav.files['$book/a.mp3'] = data;
+    dav.chunkSize = 8 * 1024;
+    dav.hold('$book/a.mp3', afterBytes: 64 * 1024);
+    final firstDone = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [WebDavEntry.under(book, 'a.mp3')], manual: true);
+    await dav.held!.future.timeout(const Duration(seconds: 20));
+    final secondDone = nextFinished('/later');
+    WebDavCacheManager.downloadBook(config: config, bookPath: '/later', bookName: 'later', files: [WebDavEntry.under('/later', 'x.mp3')], manual: true);
+    await settle();
+    expect(WebDavCacheManager.activeDownloads(), hasLength(2));
+
+    WebDavCacheManager.cancelAllDownloads();
+    await firstDone.future.timeout(const Duration(seconds: 10));
+    await secondDone.future.timeout(const Duration(seconds: 10));
+    expect(WebDavCacheManager.activeDownloads(), isEmpty);
+
+    dav.release();
+    await settle(100);
+    dav.files['$book/b.mp3'] = bytes(50 * 1024, 17);
+    final again = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [WebDavEntry.under(book, 'b.mp3')], manual: true);
+    await again.future.timeout(const Duration(seconds: 30));
+    expect(await WebDavCacheManager.listCachedBooks(), isNotEmpty);
+
+    expect(await WebDavCacheManager.deleteAll(), isTrue);
+    expect(await WebDavCacheManager.listCachedBooks(), isEmpty);
+    expect(await WebDavCacheManager.totalCacheBytes(), 0);
+  });
+
+  test('中文、带空格和 # 的文件名原样落盘，请求地址按段编码', () async {
+    const name = '第 1 回 #序章（上）.mp3';
+    final data = bytes(3000, 18);
+    dav.files['$book/$name'] = data;
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [WebDavEntry.under(book, name)], manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 1);
+    final dir = await bookDir();
+    expect(await File(WebDavCacheManager.localFilePath(dir, name)).readAsBytes(), data);
+  });
+}
+
+/// 一个最小的 WebDAV：只支持带 Range 的 GET。可以按路径强制状态码、按发送字节数把
+/// 某一路响应停住（模拟网络变慢），好让测试在传输途中动手。
+class _FakeDav {
+  _FakeDav._(this.server, this.files);
+
+  final HttpServer server;
+  final Map<String, Uint8List> files;
+
+  /// 路径 → 强制返回的状态码。
+  final Map<String, int> status = {};
+
+  /// 收到的请求：`GET <路径> [range: bytes=N-]`。
+  final List<String> requests = [];
+  final Map<String, int> _sent = {};
+
+  int chunkSize = 32 * 1024;
+
+  /// 把 206 响应的 Content-Range 起点谎报成 0（数据还是按真实 offset 发的）。
+  bool lieAboutRangeStart = false;
+
+  String? _holdPath;
+  int _holdAfter = 0;
+  Completer<void>? held;
+  Completer<void>? _release;
+
+  static Future<_FakeDav> start(Map<String, Uint8List> files) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final dav = _FakeDav._(server, files);
+    server.listen((request) => unawaited(dav._handle(request)));
+    return dav;
+  }
+
+  /// 让 [path] 这一路响应发够 [afterBytes] 字节后停住，直到 [release]。
+  void hold(String path, {required int afterBytes}) {
+    _holdPath = path;
+    _holdAfter = afterBytes;
+    held = Completer<void>();
+    _release = Completer<void>();
+  }
+
+  void release() {
+    final release = _release;
+    if (release != null && !release.isCompleted) release.complete();
+  }
+
+  /// 让接下来这一个请求「收到后先压着响应头不发」，直到 [release]。
+  /// 用来复现「请求已发出、客户端还没开始收数据」这个窗口里取消任务的竞态。
+  bool _holdHeaders = false;
+  Completer<void>? headersHeld;
+
+  void holdHeaders() {
+    _holdHeaders = true;
+    headersHeld = Completer<void>();
+    _release = Completer<void>();
+  }
+
+  Future<void> close() => server.close(force: true);
+
+  Future<void> _handle(HttpRequest request) async {
+    // pathSegments 是解码后的；服务器那边用的是解码后的规范路径。
+    final path = '/${request.uri.pathSegments.join('/')}';
+    final range = request.headers.value(HttpHeaders.rangeHeader);
+    requests.add('GET $path${range != null ? ' [range: $range]' : ''}');
+    final response = request.response;
+
+    final forced = status[path];
+    if (forced != null) {
+      response.statusCode = forced;
+      await response.close();
+      return;
+    }
+    final bytes = files[path];
+    if (bytes == null) {
+      response.statusCode = HttpStatus.notFound;
+      await response.close();
+      return;
+    }
+    var offset = 0;
+    if (range != null) {
+      final match = RegExp(r'bytes=(\d+)-').firstMatch(range);
+      if (match != null) offset = int.parse(match.group(1)!);
+      if (offset >= bytes.length) {
+        response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
+        await response.close();
+        return;
+      }
+      response.statusCode = HttpStatus.partialContent;
+      // lieAboutRangeStart = 模拟一台 Range 处理坏了的服务器：数据从 offset 给，
+      // 头里却声称从 0 开始。客户端必须核对 Content-Range，别把对不上的数据拼进残片。
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        lieAboutRangeStart
+            ? 'bytes 0-${bytes.length - 1}/${bytes.length}'
+            : 'bytes $offset-${bytes.length - 1}/${bytes.length}',
+      );
+    }
+    if (_holdHeaders) {
+      _holdHeaders = false; // 只拦这一个请求
+      headersHeld?.complete();
+      await _release?.future;
+    }
+    response.contentLength = bytes.length - offset;
+    try {
+      var sent = offset;
+      while (sent < bytes.length) {
+        final end = math.min(sent + chunkSize, bytes.length);
+        final chunk = Uint8List.sublistView(bytes, sent, end);
+        response.add(chunk);
+        await response.flush();
+        sent = end;
+        _sent[path] = sent;
+        if (path == _holdPath && sent >= _holdAfter) {
+          final heldCompleter = held;
+          if (heldCompleter != null && !heldCompleter.isCompleted) heldCompleter.complete();
+          await _release?.future;
+        }
+      }
+      await response.close();
+    } catch (_) {
+      // 客户端中途断了（取消、断网）：这一路到此为止。
+    }
+  }
+}

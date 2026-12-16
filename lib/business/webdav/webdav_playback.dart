@@ -1,0 +1,1170 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:echoread/business/events/play_error_event.dart';
+import 'package:echoread/business/events/play_position_event.dart';
+import 'package:echoread/business/utils/app_lifecycle.dart';
+import 'package:echoread/business/utils/log_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
+import 'package:echoread/business/webdav/webdav_book_files.dart' as book_files;
+import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_listen_log.dart';
+import 'package:echoread/business/webdav/webdav_metadata.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:echoread/business/webdav/webdav_network.dart';
+import 'package:echoread/business/webdav/webdav_prefs.dart';
+import 'package:echoread/business/webdav/webdav_resume.dart';
+import 'package:echoread/business/webdav/webdav_skip.dart';
+import 'package:echoread/business/webdav/webdav_sleep_timer.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
+import 'package:echoread/main.dart';
+import 'package:audio_service/audio_service.dart';
+import 'package:audio_session/audio_session.dart';
+import 'package:easy_localization/easy_localization.dart';
+import 'package:flutter/material.dart' show AlertDialog, Text, TextButton;
+import 'package:flutter/foundation.dart';
+import 'package:get/get.dart' hide Trans;
+import 'package:just_audio/just_audio.dart';
+
+/// 一次载入请求的结果。
+enum WebDavPlayResult {
+  /// 载入成功。
+  ok,
+
+  /// 载入失败（断网、服务器出错、文件播不了）。
+  failed,
+
+  /// 被后来的请求顶掉了（用户又选了别的书），界面不用提示。
+  superseded,
+}
+
+/// 当前播放到哪儿了（书、文件相对路径、文件内秒数）。
+typedef WebDavPlayPoint = ({String bookPath, String bookName, String filePath, int index, double position});
+
+/// 正在播放的这一集的 WebDAV 上下文，供界面读取。
+class WebDavNowPlaying {
+  final String bookPath;
+  final String bookName;
+  final int fileIndex;
+  final int fileCount;
+
+  /// 当前文件相对书目录的路径（多碟的书是 `CD2/03.mp3`）。
+  final String filePath;
+
+  /// 队列只是已缓存的子集（离线时的兜底），联网后会自动换成完整队列。
+  final bool partial;
+
+  /// 封面地址，没有封面时为空串。
+  final String coverUrl;
+
+  /// 封面在 WebDAV 上，取图时要带认证头。
+  final bool coverNeedsAuth;
+
+  const WebDavNowPlaying({
+    required this.bookPath,
+    required this.bookName,
+    required this.fileIndex,
+    required this.fileCount,
+    required this.filePath,
+    required this.partial,
+    required this.coverUrl,
+    required this.coverNeedsAuth,
+  });
+}
+
+/// WebDAV 播放接入：建播放队列、记进度、启动续播、出错后自动恢复。
+///
+/// 每条 [MediaItem] 的 extras 里带 `sourceType == 'webdav'`，main.dart 的全局
+/// 监听据此处理进度。已缓存的文件用本地源（离线可播、不耗流量），其余走带认证头的流。
+///
+/// 出错恢复要特别注意：iOS 上播放流出错后，just_audio 会把系统播放队列整个清空并
+/// 停在空闲态。这时 seek 不起作用、play 也不重新装队列（显示在播、其实没声音），
+/// 只有重新载入整个队列才能接着播。所以这里的恢复一律走「重新载入 + 回到上次位置」。
+class WebDavPlayback {
+  WebDavPlayback._();
+
+  static const String sourceType = 'webdav';
+
+  static const Duration _loadTimeout = Duration(seconds: 30);
+  static const Duration _saveInterval = Duration(seconds: 5);
+  /// 换书/续播前列整本书清单的总预算。CD2 这类网盘代理一次 PROPFIND 要 1-2 秒，
+  /// 大部头（几十个子目录）走完加内部重试轻松超过 15 秒——预算给太小，换书就
+  /// 「经常播放不了」。内部单次请求有 20s 超时×3 次重试，这里只是防挂死的天花板。
+  static const Duration listBookTimeout = Duration(seconds: 60);
+  static const Duration _listTimeout = listBookTimeout;
+
+  /// 出错后重新载入，稳定播放这么久才算恢复成功，重试次数归零。
+  static const Duration _settleTime = Duration(seconds: 10);
+
+  /// 自动恢复的重试间隔。用完还不行就停下来告诉用户。
+  static const List<Duration> _recoverDelays = [
+    Duration(seconds: 2),
+    Duration(seconds: 5),
+    Duration(seconds: 10),
+  ];
+
+  /// 断网后最多等这么久；超时就不自动续播了，位置照常记着。
+  static const Duration _resumeWaitLimit = Duration(minutes: 30);
+
+  /// 每次载入加一。启动续播要等网络，期间用户可能已经手动选了书。
+  static int _generation = 0;
+
+  /// 载入请求排队执行。并发加载会互相覆盖队列，之后的 seek / play 就错位了。
+  static Future<void> _gate = Future<void>.value();
+
+  static bool _loading = false;
+
+  /// 载入刚结束的一小段时间里进度流会先报 0（还没跳到起始位置），这时不能落盘，
+  /// 否则被杀掉后进度就丢了。
+  static DateTime? _holdPersistUntil;
+
+  /// 当前队列对应的服务器、清单。自动恢复、离线子集换完整队列时用。
+  static WebDavConfig? _config;
+  static List<WebDavEntry> _files = const [];
+  static bool _partial = false;
+
+  static DateTime? _pausedAt;
+  static String? _pausedItemId;
+  static DateTime? _lastSavedAt;
+  static String? _lastSavedKey;
+  static bool _dirty = false;
+
+  /// 最近一次确认过的播放位置（哪一集的第几秒）。出错恢复从这里接着播。
+  static ({int index, double position})? _lastGood;
+
+  /// 出错前用户是不是要听的（按了播放）。
+  static bool _wantPlaying = false;
+  static int _recoveries = 0;
+  static bool _recovering = false;
+  static bool _resumeWhenOnline = false;
+  static DateTime? _resumeDeadline;
+  static int? _pendingErrorIndex;
+  static int? _lastErrorIndex;
+  static DateTime? _recoveredAt;
+  static bool _watchingNetwork = false;
+
+  /// 每个文件只自动跳一次的记号（书#文件）。
+  static String? _skipIntroDone;
+  static String? _skipOutroDone;
+
+  // ------------------------------------------------------------ 条目判定
+
+  /// 下面几个判定和播放列表的规则都在 webdav_book_files / webdav_sort 里，
+  /// 这里留一层同名入口，页面不用关心规则放在哪个文件。
+  static String extensionOf(String fileName) => book_files.extensionOf(fileName);
+
+  static bool isAudioEntry(WebDavEntry entry) => book_files.isAudioEntry(entry);
+
+  static bool isPlayableEntry(WebDavEntry entry) => isPlayable(entry, ios: Platform.isIOS);
+
+  static bool isPlayable(WebDavEntry entry, {required bool ios}) =>
+      book_files.isPlayableEntry(entry, ios: ios);
+
+  static bool isImageEntry(WebDavEntry entry) {
+    if (entry.isCollection) return false;
+    return const {'jpg', 'jpeg', 'png', 'webp'}.contains(extensionOf(entry.name));
+  }
+
+  /// 文件名去掉扩展名，用作集名。
+  static String displayName(String fileName) => book_files.displayName(fileName);
+
+  /// 目录里能播的音频，保持传入的顺序。
+  static List<WebDavEntry> audioFilesOf(List<WebDavEntry> entries) =>
+      book_files.audioFilesOf(entries, ios: Platform.isIOS);
+
+  /// 书目录里的封面：优先叫 cover / folder / front 的图，其次第一张图。
+  static WebDavEntry? pickCoverEntry(List<WebDavEntry> entries) {
+    WebDavEntry? firstImage;
+    for (final entry in entries) {
+      if (!isImageEntry(entry)) continue;
+      firstImage ??= entry;
+      final lower = entry.name.toLowerCase();
+      final stem = lower.substring(0, lower.length - extensionOf(lower).length - 1);
+      if (stem.startsWith('cover') || stem == 'folder' || stem.startsWith('front')) return entry;
+    }
+    return firstImage;
+  }
+
+  /// 多碟的书里，集名带上碟名（`CD2 / 03`），不然锁屏和队列里全是 `01`。
+  static String episodeTitle(WebDavEntry entry, String bookPath) {
+    final relPath = entry.relPathUnder(bookPath);
+    final slash = relPath.lastIndexOf('/');
+    final name = displayName(entry.name);
+    return slash < 0 ? name : '${relPath.substring(0, slash)} / $name';
+  }
+
+  /// 这本书的完整播放列表（多文件夹的书按文件夹顺序连成一张）。
+  ///
+  /// 有子文件夹没列出来时抛错：拿一份缺了角的清单去恢复播放，会认错集。
+  static Future<book_files.WebDavBookPlaylist> listBookPlaylist(
+    WebDavConfig config,
+    String bookPath, {
+    bool force = false,
+  }) async {
+    final api = WebDavApi(config);
+    final top = await WebDavDirCache.list(api, bookPath, force: force);
+    final playlist = await book_files.buildWebDavPlaylist(
+      list: (path) => WebDavDirCache.list(api, path, force: force),
+      bookPath: bookPath,
+      topEntries: top,
+      ios: Platform.isIOS,
+    );
+    if (playlist.failedFolders > 0) throw WebDavException('webdav.err_list'.tr());
+    return playlist;
+  }
+
+  // ------------------------------------------------------------ 当前播放
+
+  static MediaItem? get currentItem {
+    final tag = player.sequenceState.currentSource?.tag;
+    return tag is MediaItem ? tag : null;
+  }
+
+  static bool get isCurrentSource =>
+      currentItem?.extras?['sourceType'] == sourceType;
+
+  static WebDavNowPlaying? nowPlaying() {
+    final item = currentItem;
+    final extras = item?.extras;
+    if (item == null || extras == null || extras['sourceType'] != sourceType) return null;
+    final bookPath = extras['webdavBookPath'] as String? ?? '';
+    final index = _asInt(extras['webdavFileIndex']);
+    return WebDavNowPlaying(
+      bookPath: bookPath,
+      bookName: extras['webdavBookName'] as String? ?? '',
+      fileIndex: index,
+      fileCount: _asInt(extras['webdavFileCount']),
+      filePath: extras['webdavFilePath'] as String? ?? (extras['webdavFileName'] as String? ?? ''),
+      partial: extras['webdavPartial'] == true,
+      coverUrl: extras['webdavCoverUrl'] as String? ?? '',
+      coverNeedsAuth: extras['webdavCoverAuth'] == true,
+    );
+  }
+
+  /// 当前播放到哪儿了（睡眠定时用）。
+  static WebDavPlayPoint? currentPoint() {
+    final item = currentItem;
+    final extras = item?.extras;
+    if (item == null || extras == null || extras['sourceType'] != sourceType) return null;
+    final bookPath = extras['webdavBookPath'] as String? ?? '';
+    if (bookPath.isEmpty) return null;
+    final index = _asInt(extras['webdavFileIndex']);
+    var filePath = extras['webdavFilePath'] as String? ?? '';
+    if (filePath.isEmpty && index >= 0 && index < _files.length) {
+      filePath = _files[index].relPathUnder(bookPath);
+    }
+    return (
+      bookPath: bookPath,
+      bookName: extras['webdavBookName'] as String? ?? '',
+      filePath: filePath,
+      index: index,
+      position: player.position.inMilliseconds / 1000.0,
+    );
+  }
+
+  /// 由保存的进度算出从哪里开始。
+  static ({int index, double position}) resolveStart(
+    WebDavProgress? progress,
+    List<WebDavEntry> files,
+    String bookPath,
+  ) => WebDavProgress.resolveStart(progress, files, bookPath);
+
+  // ---------------------------------------------------------------- 加载
+
+  /// 载入播放队列。
+  ///
+  /// [resume] 为 true 时忽略 [startIndex] / [seekSeconds]，改用保存的进度。
+  /// [partialList] 为 true 表示 [audioFiles] 只是已缓存的子集（离线），这种进度
+  /// 不会被当成「整本听完」，联网后队列会自动换成完整的。
+  ///
+  /// 返回 [WebDavPlayResult.failed] 才需要提示用户；被后来的请求顶掉的那种不用管。
+  static Future<WebDavPlayResult> play({
+    required WebDavConfig config,
+    required String bookPath,
+    required String bookName,
+    required List<WebDavEntry> audioFiles,
+    int startIndex = 0,
+    double seekSeconds = 0,
+    bool autoPlay = true,
+    bool resume = false,
+    bool partialList = false,
+  }) async {
+    ++_generation;
+    final generation = _generation;
+    _lastErrorIndex = null;
+    _recoveries = 0;
+    _resumeWhenOnline = false;
+    if (_loading) unawaited(_interruptLoad());
+    return await _exclusive(() => _load(
+          config: config,
+          bookPath: bookPath,
+          bookName: bookName,
+          audioFiles: audioFiles,
+          startIndex: startIndex,
+          seekSeconds: seekSeconds,
+          autoPlay: autoPlay,
+          resume: resume,
+          partialList: partialList,
+          generation: generation,
+        ));
+  }
+
+  /// 用当前清单重新载入（出错恢复、离线子集换完整队列用）。
+  static Future<bool> _reload({
+    required bool autoPlay,
+    int startIndex = 0,
+    double seekSeconds = 0,
+    bool resume = false,
+  }) async {
+    final config = _config;
+    final files = _files;
+    if (config == null || files.isEmpty) return false;
+    final extras = _currentExtras();
+    ++_generation;
+    final result = await _exclusive(() => _load(
+          config: config,
+          bookPath: extras['webdavBookPath'] as String? ?? '',
+          bookName: extras['webdavBookName'] as String? ?? '',
+          audioFiles: files,
+          startIndex: startIndex,
+          seekSeconds: seekSeconds,
+          autoPlay: autoPlay,
+          resume: resume,
+          partialList: false,
+          generation: _generation,
+        ));
+    return result == WebDavPlayResult.ok;
+  }
+
+  /// 停掉正在进行的载入。超时的那一次其实还在后台跑，不停掉的话它晚点完成时
+  /// 会顶掉现在的队列；用户换书时同理。
+  static Future<void> _interruptLoad() async {
+    try {
+      // 原生层一旦卡住，stop() 可能永不返回；不设超时会把载入闸门堵死，
+      // 之后所有播放请求都排在它后面，表现就是「点播放一直没反应」。
+      await player.stop().timeout(const Duration(seconds: 5));
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'interrupt load failed: $e');
+    }
+  }
+
+  /// 续播前先把清单备好。
+  ///
+  /// 缓存已经是整本：直接用缓存，不用等网络，没网也一样。否则联网取完整清单；
+  /// 取不到（断网、服务器没响应）退回缓存里有的那几集，[partial] 标成不完整。
+  static Future<({List<WebDavEntry> files, bool partial, int cachedCount})> prepareResume(
+    WebDavConfig config,
+    String bookPath,
+  ) async {
+    final progress = WebDavStore.loadProgress(bookPath);
+    // 缓存按书库（服务器/账号）隔离，读写都带这份配置的 scope。
+    final scopeKey = WebDavApi(config).scopeKey;
+    final dir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: scopeKey);
+    final cached = dir == null ? const <WebDavEntry>[] : await WebDavCacheManager.loadCachedEntries(bookPath, scopeKey: scopeKey);
+    final cacheTotal = dir == null ? null : (await WebDavCacheManager.cacheSummaryOf(bookPath, scopeKey: scopeKey))?.total;
+    final plan = planLaunch(
+      progress: progress,
+      cached: cached,
+      cacheTotal: cacheTotal,
+      offline: WebDavNetwork.isOffline,
+    );
+    if (plan.useCache) return (files: cached, partial: plan.partial, cachedCount: cached.length);
+    try {
+      final playlist = await listBookPlaylist(config, bookPath).timeout(_listTimeout);
+      // 目录展开超限的书清单被截断（truncated）：照常续播，但要按部分列表
+      // 传下去，不能当整本书——听完判定/自动缓存都会失真。
+      return (files: playlist.files, partial: playlist.truncated, cachedCount: cached.length);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'list for resume failed, fall back to cache: $e');
+      // 本地一份缓存都没有时（第一次听/换的新书），回退只会给出空清单，
+      // 让用户看到的是「没有音频」这种假原因。把真实原因（超时/HTTP错误）
+      // 抛出去，界面才能提示重试；有缓存的书才走回退。
+      if (cached.isEmpty) rethrow;
+      return (files: cached, partial: true, cachedCount: cached.length);
+    }
+  }
+
+  /// 启动时恢复上次的书：[autoPlay] 决定直接播还是停在原位等用户点。
+  ///
+  /// 用户在这期间手动选了书就直接让位（[play] 一被调用这里就作废）。
+  /// 睡眠定时停在半夜里的那种，第二天打开不自己响起来，停在原地等用户点。
+  static Future<void> resumeLastOnLaunch({required bool autoPlay}) async {
+    try {
+      if (_generation != 0) return;
+      final last = WebDavStore.loadLastPlaying();
+      final config = WebDavStore.loadConfig();
+      final bookPath = last?['bookPath'];
+      if (last == null || config == null || bookPath == null) return;
+      final bookName = last['bookName'] ?? '';
+      final progress = WebDavStore.loadProgress(bookPath);
+      final prepared = await prepareResume(config, bookPath);
+      if (_generation != 0) return;
+      if (prepared.files.isEmpty) return;
+      final sleepStop = WebDavStore.loadSleepStop();
+      final stoppedByTimer = sleepStop != null && sleepStop.bookPath == bookPath;
+      await play(
+        config: config,
+        bookPath: bookPath,
+        bookName: bookName,
+        audioFiles: prepared.files,
+        autoPlay: autoPlay && !stoppedByTimer && progress?.isFinished != true,
+        resume: true,
+        partialList: prepared.partial,
+      );
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'resume on launch failed: $e');
+    }
+  }
+
+  static Future<List<WebDavEntry>> listBookFiles(WebDavConfig config, String bookPath) async {
+    return (await listBookPlaylist(config, bookPath)).files;
+  }
+
+  static Future<WebDavPlayResult> _load({
+    required WebDavConfig config,
+    required String bookPath,
+    required String bookName,
+    required List<WebDavEntry> audioFiles,
+    required int startIndex,
+    required double seekSeconds,
+    required bool autoPlay,
+    required bool resume,
+    required bool partialList,
+    required int generation,
+  }) async {
+    if (audioFiles.isEmpty) return WebDavPlayResult.failed;
+    // 排在后面的请求已经作废（用户又选了别的书）。
+    if (generation != _generation) return WebDavPlayResult.superseded;
+    _loading = true;
+    // 上一本（或文件夹队列）播到了末尾：just_audio 播完后 playing 仍保持 true、
+    // play() 会直接返回，此时只 setAudioSources 不会出声（界面还显示「在播」）。
+    // 先把播放态清零，装好新队列后再 play() 才真正开始播。
+    if (player.processingState == ProcessingState.completed) {
+      try {
+        await player.pause();
+      } catch (e) {
+        LogUtils.loge('WEBDAV', 'reset completed state failed: $e');
+      }
+    }
+    try {
+      WebDavProgress? saved;
+      var index = startIndex;
+      var position = seekSeconds < 0 ? 0.0 : seekSeconds;
+      if (resume) {
+        saved = WebDavStore.loadProgress(bookPath);
+        final start = WebDavProgress.resolveStart(saved, audioFiles, bookPath, allowIndexFallback: !partialList);
+        index = start.index;
+        position = start.position;
+      } else if (index < 0 || index >= audioFiles.length) {
+        index = 0;
+      }
+      // 越界防御（兜底保险）：resolveStart 和上面的分支都已把值收在安全范围，
+      // 这里在真正使用前再夹一道，防后续改动引入越界下标；position 还要防
+      // NaN/∞——它们会让下面的 Duration 构造直接抛异常。
+      final clamped = WebDavProgress.clampStart(index, position, audioFiles.length);
+      index = clamped.index;
+      position = clamped.position;
+
+      final auth = WebDavApi(config).authHeaders;
+      final meta = WebDavMetadata.display(bookPath, bookName);
+      final title = meta.title.isNotEmpty ? meta.title : bookName;
+      final author = meta.author;
+      final metaCover = meta.coverUrl;
+      final savedCoverHref = metaCover.isNotEmpty ? WebDavStore.noCover : (WebDavStore.loadCoverHref(bookPath) ?? WebDavStore.noCover);
+      final hasDavCover = savedCoverHref != WebDavStore.noCover;
+      final artUri = metaCover.isNotEmpty
+          ? Uri.tryParse(metaCover)
+          : (hasDavCover ? config.uriFor(savedCoverHref) : null);
+      final coverNeedsAuth = metaCover.isEmpty && hasDavCover;
+
+      final cachedDir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: WebDavApi(config).scopeKey);
+      final cached = cachedDir == null
+          ? const <String, int>{}
+          : await WebDavCacheManager.cachedFilesIn(cachedDir);
+
+      final fileCount = audioFiles.length;
+      final sources = <AudioSource>[];
+      // AudioSource 基类不暴露 tag，下标对应的 MediaItem 另存一份。
+      final items = <MediaItem>[];
+      // 隐私模式：锁屏和通知里不露书名/集名/封面。
+      final privacy = WebDavPrefs.privacyMode;
+      for (var i = 0; i < fileCount; i++) {
+        final entry = audioFiles[i];
+        final relPath = entry.relPathUnder(bookPath);
+        final isLocal = cached.containsKey(relPath);
+        final tag = MediaItem(
+          id: 'webdav_${WebDavApi.djb2Hex(bookPath)}_$i',
+          title: privacy ? '♪ ${i + 1}/$fileCount' : episodeTitle(entry, bookPath),
+          album: privacy ? 'EchoRead' : title,
+          artist: privacy ? '' : author,
+          artUri: privacy ? null : artUri,
+          artHeaders: privacy ? null : (coverNeedsAuth ? auth : WebDavMetadata.coverHeaders(metaCover)),
+          extras: {
+            'sourceType': sourceType,
+            'webdavBookPath': bookPath,
+            'webdavBookName': bookName,
+            'webdavFileIndex': i,
+            'webdavFileCount': fileCount,
+            'webdavFileName': entry.name,
+            'webdavFilePath': relPath,
+            'webdavIsLocal': isLocal,
+            'webdavPartial': partialList,
+            'webdavCoverUrl': artUri?.toString() ?? '',
+            'webdavCoverAuth': coverNeedsAuth,
+          },
+        );
+        final AudioSource source;
+        if (isLocal && cachedDir != null) {
+          source = AudioSource.file(
+            WebDavCacheManager.localFilePath(cachedDir, relPath),
+            tag: tag,
+          );
+        } else {
+          source = AudioSource.uri(config.uriFor(entry.hrefPath), headers: auth, tag: tag);
+        }
+        sources.add(source);
+        items.add(tag);
+      }
+      if (generation != _generation) return WebDavPlayResult.superseded;
+
+      // 启动续播时把「上次暂停时刻」设成进度保存时间，第一次按播放才知道要回退多少。
+      _pausedAt = saved != null && saved.updatedAt.isNotEmpty
+          ? DateTime.tryParse(saved.updatedAt)
+          : null;
+      _pausedItemId = items[index].id;
+      _lastSavedAt = null;
+      _lastSavedKey = null;
+      _dirty = false;
+
+      try {
+        await player
+            .setAudioSources(
+              sources,
+              initialIndex: index,
+              initialPosition: Duration(milliseconds: (position * 1000).round()),
+            )
+            .timeout(_loadTimeout);
+      } on TimeoutException {
+        await _interruptLoad();
+        return WebDavPlayResult.failed;
+      } on PlayerInterruptedException {
+        return WebDavPlayResult.superseded;
+      } on PlayerException catch (e) {
+        // 音源装载失败（404、格式不支持、解码器出错等）：不外抛打断加载流程，
+        // 停掉半装的队列、记日志，走 failed 让既有 errorStream → handleError
+        // 链路提示用户，可重试换集。外层 catch 仍是最后兜底。
+        LogUtils.loge('WEBDAV', 'setAudioSources failed: ${e.code} ${e.message}');
+        await _interruptLoad();
+        return generation == _generation ? WebDavPlayResult.failed : WebDavPlayResult.superseded;
+      }
+      // 加载期间用户又选了别的书：这一份不播，马上会被下一次载入顶掉。
+      if (generation != _generation) return WebDavPlayResult.superseded;
+
+      _config = config;
+      _files = List<WebDavEntry>.unmodifiable(audioFiles);
+      _partial = partialList;
+      _wantPlaying = autoPlay;
+      _holdPersistUntil = DateTime.now().add(const Duration(seconds: 2));
+      _skipIntroDone = null;
+      _skipOutroDone = null;
+      _ensureWatchingNetwork();
+      if (autoPlay) {
+        // 播放启动 fire-and-forget：just_audio 的 play() Future 要到暂停/停止/播完
+        // 才完成，await 它会把整个 _load 挂在「播放中」——_loading 长期为 true、
+        // 最近在听/自动缓存/清理全部被推迟。源此刻已装好，播放启动失败不回滚
+        // 加载（用户手点播放键即可重试），错误经这里记日志并走既有 errorStream 链路。
+        unawaited(player.play().catchError((Object e) {
+          LogUtils.loge('WEBDAV', 'play after load failed: $e');
+        }));
+      }
+
+      // 载入成功才记「最近在听」：加载失败的书不该下次启动又被恢复出来。
+      // 不等播放启动——加载成功即保存，保证最近在听/自动缓存数秒内就位。
+      WebDavStore.saveLastPlaying(bookPath: bookPath, bookName: bookName);
+      if (!partialList) {
+        // 不变式：只有完整清单才允许自动缓存。部分列表（离线兜底子集、目录
+        // 截断）缺哪些集是未知的，自动缓存会把缺角清单记成「整本已缓存」，
+        // 之后离线恢复就会拿它当完整书。截断/离线的书让用户手动按需缓存。
+        // 正在听的这本书插到下载队首，从当前这集往后先下。
+        WebDavCacheManager.downloadBook(
+          config: config,
+          bookPath: bookPath,
+          bookName: bookName,
+          files: audioFiles,
+          priorityStartIndex: index,
+          priority: true,
+        );
+      }
+      // 换了书，之前听完的那些可以清缓存了（它们已经不在播放器里）。
+      unawaited(WebDavCacheManager.cleanupFinishedIfEnabled(exceptBookPath: bookPath));
+      return WebDavPlayResult.ok;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'load $bookPath failed: $e');
+      return generation == _generation ? WebDavPlayResult.failed : WebDavPlayResult.superseded;
+    } finally {
+      _loading = false;
+    }
+  }
+
+  /// 播完（completed）后从头重播。
+  ///
+  /// just_audio 播完后 playing 仍为 true、play() 会直接返回；seek 回起点会让原生端
+  /// 自动接着播。若此前被手动暂停（playing=false），seek 后再补一次 play。
+  static Future<void> replayFromStart() async {
+    try {
+      await player.seek(Duration.zero, index: 0);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'replay seek failed: $e');
+    }
+    if (!player.playing) await player.play();
+  }
+
+  /// 跳到某一集的某个位置。出错后的队列 seek 不起作用，这种情况改成重新载入。
+  static Future<void> seekTo(int index, {double position = 0}) async {
+    final target = Duration(milliseconds: (position * 1000).round());
+    if (!isCurrentSource || _loading || player.processingState != ProcessingState.idle) {
+      await player.seek(target, index: index);
+      return;
+    }
+    _pausedAt = null;
+    await _reload(autoPlay: _wantPlaying || player.playing, startIndex: index, seekSeconds: position);
+  }
+
+  /// 上一次睡眠定时停在了哪儿；不是这本书、或者用户已经手动接着听过，返回 null。
+  static WebDavSleepStop? sleepStopOf(String bookPath) {
+    final stop = WebDavStore.loadSleepStop();
+    return stop != null && stop.bookPath == bookPath ? stop : null;
+  }
+
+  /// 回到睡眠定时开始的地方重听。
+  static Future<bool> restartFromSleepStop() async {
+    final stop = WebDavStore.loadSleepStop();
+    final config = WebDavStore.loadConfig();
+    if (stop == null || config == null) return false;
+    final position = stop.startPosition < 0 ? 0.0 : stop.startPosition;
+    _pausedAt = null; // 明确要求回到那一处，不要再自动回退几秒
+    final now = nowPlaying();
+    if (now != null && now.bookPath == stop.bookPath && _files.isNotEmpty) {
+      final index = _files.indexWhere((file) => file.relPathUnder(stop.bookPath) == stop.startFilePath);
+      if (index >= 0) {
+        await seekTo(index, position: position);
+        try {
+          await player.play();
+        } catch (e) {
+          LogUtils.loge('WEBDAV', 'restart from sleep stop failed: $e');
+        }
+        return true;
+      }
+    }
+    var files = <WebDavEntry>[];
+    try {
+      files = await listBookFiles(config, stop.bookPath).timeout(_listTimeout);
+    } catch (e) {
+      files = await WebDavCacheManager.loadCachedEntries(stop.bookPath, scopeKey: WebDavApi(config).scopeKey);
+    }
+    final index = files.indexWhere((file) => file.relPathUnder(stop.bookPath) == stop.startFilePath);
+    if (index < 0) return false;
+    final result = await play(
+      config: config,
+      bookPath: stop.bookPath,
+      bookName: stop.bookName,
+      audioFiles: files,
+      startIndex: index,
+      seekSeconds: position,
+    );
+    return result == WebDavPlayResult.ok;
+  }
+
+  /// 把这本书的收听进度清零（详情页「重置进度」入口）。
+  ///
+  /// 正在播这本书时不能只删存储：播放器仍停在原位置，进度流几秒内就会把
+  /// 刚删掉的进度写回来。所以先把播放器拉回第 1 集 0 秒、复位节流/回退/
+  /// 跳片头片尾状态，再排队清除并立刻落一份零进度，后续进度流从零接着记。
+  /// 书没在播时仅清存储。
+  static Future<void> resetProgress(String bookPath) async {
+    if (nowPlaying()?.bookPath == bookPath) {
+      _pausedAt = null;
+      _pausedItemId = null;
+      _lastSavedAt = null;
+      _lastSavedKey = null;
+      _dirty = false;
+      // 复位后不再压制落盘：下一个进度节拍（第 1 集 0 秒）可以立刻写盘。
+      _holdPersistUntil = null;
+      _skipIntroDone = null;
+      _skipOutroDone = null;
+      // 出错恢复的快照同步归零，免得重置后一两秒内出错又跳回原位置。
+      _lastGood = (index: 0, position: 0);
+      if (WebDavStore.loadSleepStop()?.bookPath == bookPath) {
+        WebDavStore.clearSleepStop();
+      }
+      try {
+        await player.seek(Duration.zero, index: 0);
+      } catch (e) {
+        LogUtils.loge('WEBDAV', 'reset progress seek failed: $e');
+      }
+      // 先排队清除（等链上既有写盘完成后删除），紧接着落零进度：
+      // 界面马上显示「第 1 集 0 秒」，而不是等下一个进度节拍。
+      WebDavStore.clearProgress(bookPath);
+      final first = _files.isNotEmpty ? _files[0] : null;
+      WebDavStore.saveProgress(WebDavProgress(
+        bookPath: bookPath,
+        fileIndex: 0,
+        fileName: first?.name ?? '',
+        filePath: first?.relPathUnder(bookPath) ?? '',
+        positionInFile: 0,
+        fileDuration: 0,
+        fileCount: _files.length,
+        partialList: _partial,
+        updatedAt: DateTime.now().toIso8601String(),
+      ));
+      return;
+    }
+    WebDavStore.clearProgress(bookPath);
+  }
+
+  static Future<T> _exclusive<T>(Future<T> Function() task) {
+    final completer = Completer<T>();
+    _gate = _gate
+        .then((_) async {
+          try {
+            completer.complete(await task());
+          } catch (e, stack) {
+            completer.completeError(e, stack);
+          }
+        })
+        .catchError((Object _) {});
+    return completer.future;
+  }
+
+  // ------------------------------------------------------------ 出错恢复
+
+  /// 播放器报错了。处理得了的返回 true，界面不用再提示。
+  ///
+  /// * 断网：等网络回来自动从上次位置续播，这期间不反复报错。
+  /// * 偶发出错：隔几秒重新载入，从上次位置接着播。
+  /// * 试了几次都不行：停下并提示一次。
+  static bool handleError(PlayerException error) {
+    if (!isCurrentSource) return false;
+    // 正在载入新队列：这时报的错由载入流程自己收尾。
+    if (_loading) return true;
+    LogUtils.loge('WEBDAV', 'playback error code=${error.code} index=${error.index}: ${error.message}');
+    _pendingErrorIndex = error.index;
+    unawaited(_recoverNow());
+    return true;
+  }
+
+  static Future<void> _recoverNow() async {
+    if (_recovering) return;
+    final config = _config;
+    if (_loading || config == null || _files.isEmpty) return;
+    _recovering = true;
+    try {
+      final generation = _generation;
+      while (true) {
+        if (WebDavNetwork.isOffline) {
+          // 没网时重试也没用：先停下（界面别显示成在播），等网络回来再续。
+          final firstTime = !_resumeWhenOnline;
+          _resumeWhenOnline = true;
+          _resumeDeadline = DateTime.now().add(_resumeWaitLimit);
+          await _pauseQuietly();
+          if (firstTime && _wantPlaying) eventBus.fire(PlayErrorEvent('webdav.msg_wait_network'.tr()));
+          return;
+        }
+        if (_recoveries >= _recoverDelays.length) {
+          await _giveUp();
+          return;
+        }
+        await Future<void>.delayed(_recoverDelays[_recoveries]);
+        _recoveries++;
+        // 等的这会儿用户已经选了别的书：不打扰。
+        if (generation != _generation || _loading) return;
+        if (WebDavNetwork.isOffline) continue;
+        var good = _lastGood;
+        final errorIndex = _pendingErrorIndex;
+        _pendingErrorIndex = null;
+        if (errorIndex != null && good != null && errorIndex != good.index) {
+          // 出错的不是刚才在播的那一集（多半是自动跳到了下一集、而下一集坏了）：
+          // 同一集第二次出错就跳过它，别整本书卡死在这一集上。
+          if (_lastErrorIndex == errorIndex && errorIndex + 1 < _files.length) {
+            good = (index: errorIndex + 1, position: 0);
+          }
+          _lastErrorIndex = errorIndex;
+        } else {
+          _lastErrorIndex = null;
+        }
+        final ok = await _reload(
+          autoPlay: _wantPlaying,
+          startIndex: good?.index ?? 0,
+          seekSeconds: good?.position ?? 0,
+        );
+        if (ok) {
+          _recoveredAt = DateTime.now();
+          return;
+        }
+        // 重新载入本身就失败了：隔一会儿接着试。
+      }
+    } finally {
+      _recovering = false;
+    }
+  }
+
+  static Future<void> _giveUp() async {
+    _wantPlaying = false;
+    _resumeWhenOnline = false;
+    await _pauseQuietly();
+    eventBus.fire(PlayErrorEvent('webdav.msg_play_failed'.tr()));
+  }
+
+  static Future<void> _pauseQuietly() async {
+    try {
+      await player.pause();
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'pause failed: $e');
+    }
+  }
+
+  static void _ensureWatchingNetwork() {
+    if (_watchingNetwork) return;
+    _watchingNetwork = true;
+    WebDavNetwork.status.addListener(_onNetworkChanged);
+  }
+
+  static void _onNetworkChanged() {
+    if (WebDavNetwork.isOffline) return;
+    if (_resumeWhenOnline) {
+      final deadline = _resumeDeadline;
+      _resumeWhenOnline = false;
+      if (deadline == null || DateTime.now().isAfter(deadline)) return;
+      unawaited(_recoverNow());
+      return;
+    }
+    // 离线时只装进了已缓存的那几集：联网了换成完整队列，位置不变。
+    if (_partial && !_loading && _files.isNotEmpty) unawaited(_upgradePartial());
+  }
+
+  static Future<void> _upgradePartial() async {
+    final config = _config;
+    final extras = _currentExtras();
+    final bookPath = extras['webdavBookPath'] as String? ?? '';
+    if (config == null || bookPath.isEmpty) return;
+    final generation = _generation;
+    final List<WebDavEntry> files;
+    try {
+      files = await listBookFiles(config, bookPath).timeout(_listTimeout);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'upgrade partial queue failed: $e');
+      return;
+    }
+    if (generation != _generation || !_partial || _loading) return;
+    if (files.length <= _files.length) {
+      _partial = false;
+      return;
+    }
+    flush();
+    await play(
+      config: config,
+      bookPath: bookPath,
+      bookName: extras['webdavBookName'] as String? ?? '',
+      audioFiles: files,
+      autoPlay: _wantPlaying,
+      resume: true,
+    );
+  }
+
+  // ---------------------------------------------------------------- 跳过片头片尾
+
+  /// 在播的内容用什么 key 存「跳过片头片尾」设置：书路径。没有在播内容返回 null。
+  static String? skipBookKey(Map<String, dynamic> extras) {
+    final bookPath = extras['webdavBookPath'];
+    if (bookPath is String && bookPath.isNotEmpty) return bookPath;
+    return null;
+  }
+
+  static String _skipItemKey(Map<String, dynamic> extras) {
+    final path = extras['webdavFilePath'];
+    if (path is String && path.isNotEmpty) return path;
+    final index = extras['webdavFileIndex'];
+    if (index is num) return '#${index.toInt()}';
+    return '';
+  }
+
+  /// positionStream 每个节拍都会进来：按这本书的设置自动跳过片头、片尾切下一集。
+  /// 只在真的在播时生效；同一集各只跳一次。
+  static void maybeAutoSkip(Map<String, dynamic> extras, Duration position) {
+    if (!player.playing) return;
+    final bookKey = skipBookKey(extras);
+    if (bookKey == null) return;
+    final settings = WebDavStore.loadSkip(bookKey);
+    if (settings == null) return;
+    final key = '$bookKey#${_skipItemKey(extras)}';
+    final duration = player.duration;
+
+    final introMs = skipIntroTargetMs(settings: settings, position: position, duration: duration);
+    if (introMs != null && _skipIntroDone != key) {
+      _skipIntroDone = key;
+      LogUtils.log('WEBDAV', 'skip intro ${settings.introSeconds}s');
+      unawaited(player.seek(Duration(milliseconds: introMs)));
+      return;
+    }
+
+    if (_skipOutroDone == key) return;
+    if (!shouldSkipOutro(
+      settings: settings,
+      position: position,
+      duration: duration ?? Duration.zero,
+      hasNext: player.hasNext,
+    )) {
+      return;
+    }
+    final index = player.currentIndex;
+    if (index == null || !player.hasNext) return;
+    _skipOutroDone = key;
+    LogUtils.log('WEBDAV', 'skip outro ${settings.outroSeconds}s -> next');
+    unawaited(player.seek(Duration.zero, index: index + 1));
+  }
+
+  // ---------------------------------------------------------------- 进度
+
+  /// 全局 positionStream 的 WebDAV 分支：节流落盘并广播进度。
+  ///
+  /// 返回 true 表示这条是 WebDAV 的，进度已处理。
+  static bool handlePositionTick(Map<String, dynamic> extras, Duration position) {
+    if (extras['sourceType'] != sourceType) return false;
+    final bookPath = extras['webdavBookPath'];
+    if (bookPath is! String || bookPath.isEmpty) return false;
+    final fileIndex = _asInt(extras['webdavFileIndex']);
+    final positionSeconds = position.inMilliseconds / 1000.0;
+    final now = DateTime.now();
+    final hold = _holdPersistUntil;
+    if (!_loading && (hold == null || now.isAfter(hold))) {
+      _lastGood = (index: fileIndex, position: positionSeconds);
+      // 睡眠定时开着但还没记上起点（先定定时、后按播放）：现在记。
+      if (WebDavSleepTimer.needsStartPoint) {
+        final point = currentPoint();
+        if (point != null) WebDavSleepTimer.noteStart(point);
+      }
+      final recoveredAt = _recoveredAt;
+      if (recoveredAt != null && _recoveries > 0 && now.difference(recoveredAt) >= _settleTime) {
+        _recoveries = 0;
+        _recoveredAt = null;
+      }
+      final lastSavedAt = _lastSavedAt;
+      final key = '$bookPath#$fileIndex';
+      if (key != _lastSavedKey ||
+          lastSavedAt == null ||
+          now.difference(lastSavedAt) >= _saveInterval) {
+        _persist(extras, positionSeconds, now);
+      } else {
+        _dirty = true;
+      }
+    }
+    // 进度只进界面（详情页/播放页的已播文本）。锁屏听书时没人看，后台不广播，
+    // 免得每个进度节拍都把一串界面监听者叫醒——落盘和自动跳过片头片尾照常。
+    if (!AppLifecycle.backgrounded) {
+      eventBus.fire(PlayPositionEvent(
+        playItemID: bookPath,
+        playItemLibraryID: sourceType,
+        fileIno: '$fileIndex',
+        chapterStartDuration: 0,
+        mediaItem: currentItem,
+        currentSyncDuration: positionSeconds,
+      ));
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------- 音频会话中断
+
+  static bool _interruptedWhilePlaying = false;
+  static bool _interruptionsWatched = false;
+
+  /// 中断进行期间用户主动暂停过：对方让出会话后不再自动续播，尊重暂停意愿。
+  static bool _pausedByUserDuringInterruption = false;
+
+  /// 用户主动暂停（播放页/队列/底栏/快捷指令）。音频会话中断期间用户按了暂停，
+  /// 靠这个标记识别，避免通话结束后违背意愿自动续播。
+  static void noteUserPause() => _pausedByUserDuringInterruption = true;
+
+  /// 用户主动发起播放：恢复「中断结束后可自动续播」的资格。
+  static void noteUserPlay() => _pausedByUserDuringInterruption = false;
+
+  /// 音频会话中断事件：被抢占时记标记，对方让出会话（退出/播完）时接着播。
+  ///
+  /// just_audio 只对带 shouldResume 的 pause 型自动续播；「另一个音频 App 被杀掉」
+  /// 这种结束往往不带 shouldResume（unknown 型），它就不处理——正是「切到别的
+  /// 听书软件再退出后不继续」的原因，这里补上。
+  static void watchInterruptions() {
+    if (_interruptionsWatched) return;
+    _interruptionsWatched = true;
+    unawaited(AudioSession.instance.then((session) {
+      session.interruptionEventStream.listen((event) {
+        if (event.begin) {
+          // 新中断开始：此刻用户还没在中断期间表达过暂停意愿。
+          _pausedByUserDuringInterruption = false;
+          if (player.playing) _interruptedWhilePlaying = true;
+          return;
+        }
+        final shouldResume = _interruptedWhilePlaying &&
+            !player.playing &&
+            !_pausedByUserDuringInterruption;
+        _interruptedWhilePlaying = false;
+        if (shouldResume && isCurrentSource) {
+          LogUtils.log('WEBDAV', 'interruption ended, resume playback');
+          unawaited(player.play());
+        }
+      });
+    }));
+  }
+
+  // ---------------------------------------------------------------- 蓝牙重连
+
+  static bool _btWatched = false;
+  static bool _btDialogShowing = false;
+
+  /// 耳机/车载蓝牙断开的那一刻（在播的话系统会把播放暂停）。
+  static DateTime? _pausedByRouteLossAt;
+
+  /// 蓝牙耳机断开又重新连上时，问一声要不要接着听。main() 里调一次。
+  ///
+  /// 断开本身不用管：iOS 会自动暂停（我们只记个时间戳）。重连只在「刚才确实是
+  /// 因为拔/断开停的、且在 10 分钟内」才弹窗，免得早上进车里弹昨晚停的那本。
+  static void watchBtResume() {
+    if (_btWatched) return;
+    _btWatched = true;
+    try {
+      unawaited(AudioSession.instance.then((session) {
+        // 拔/断开那一刻系统自己会暂停，这里只记时间戳。
+        session.becomingNoisyEventStream.listen((_) {
+          if (player.playing) _pausedByRouteLossAt = DateTime.now();
+        });
+        // 路由变化事件只有 iOS 侧有实现。
+        if (!kIsWeb && Platform.isIOS) {
+          AVAudioSession().routeChangeStream.listen((change) {
+            if (change.reason == AVAudioSessionRouteChangeReason.newDeviceAvailable) {
+              unawaited(_maybeOfferBtResume());
+            }
+          });
+        }
+      }));
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'bt resume watcher failed: $e');
+    }
+  }
+
+  static Future<void> _maybeOfferBtResume() async {
+    if (AppLifecycle.backgrounded || _btDialogShowing) return;
+    final markedAt = _pausedByRouteLossAt;
+    if (markedAt == null || DateTime.now().difference(markedAt) > const Duration(minutes: 10)) return;
+    if (!isCurrentSource || player.playing) return;
+    final item = currentItem;
+    if (item == null) return;
+    _btDialogShowing = true;
+    try {
+      final resume = await Get.dialog<bool>(
+        AlertDialog(
+          content: Text('webdav.bt_resume'.tr()),
+          actions: [
+            TextButton(onPressed: () => Get.back<bool>(result: false), child: Text('webdav.cancel'.tr())),
+            TextButton(
+              onPressed: () => Get.back<bool>(result: true),
+              child: Text('webdav.bt_resume_go'.tr()),
+            ),
+          ],
+        ),
+      );
+      if (resume == true) unawaited(player.play());
+    } finally {
+      _btDialogShowing = false;
+      _pausedByRouteLossAt = null;
+    }
+  }
+
+  /// 全局 playerStateStream 的 WebDAV 分支：暂停即落盘，恢复播放时按需要回退。
+  /// 播放历史和收听时长：不是 WebDAV 的内容也要过一遍（在里面把计时结束掉）。
+  static void trackState(PlayerState state) {
+    WebDavListenLog.onPlayerState(state.playing, currentItem);
+    if (!isCurrentSource) return;
+    if (state.playing) {
+      _wantPlaying = true;
+      if (state.processingState == ProcessingState.idle) {
+        // 出错后的死状态（显示在播、其实队列已经空了）：重新载入才能接着播。
+        if (!_loading) unawaited(_recoverNow());
+        return;
+      }
+      final pausedAt = _pausedAt;
+      final pausedItemId = _pausedItemId;
+      _pausedAt = null;
+      _pausedItemId = null;
+      final item = currentItem;
+      if (pausedAt == null || item == null || pausedItemId != item.id) return;
+      // 用户自己按了播放：睡眠定时那一篇翻过去了。
+      final stop = WebDavStore.loadSleepStop();
+      if (stop != null && stop.bookPath == item.extras?['webdavBookPath']) {
+        WebDavStore.clearSleepStop();
+      }
+      if (!WebDavPrefs.autoRewind) return;
+      final pausedFor = DateTime.now().difference(pausedAt);
+      if (pausedFor <= WebDavPrefs.rewindThreshold) return;
+      final target = player.position - const Duration(seconds: WebDavPrefs.rewindSeconds);
+      if (target > Duration.zero) {
+        LogUtils.log('WEBDAV', 'rewind ${WebDavPrefs.rewindSeconds}s after a ${pausedFor.inSeconds}s pause');
+        unawaited(player.seek(target));
+      }
+    } else if (state.processingState == ProcessingState.ready) {
+      // 真正的暂停（加载、缓冲不算）：把没落盘的进度补上，并记下暂停时刻。
+      _wantPlaying = false;
+      if (_dirty) {
+        _persist(_currentExtras(), player.position.inMilliseconds / 1000.0, DateTime.now());
+      }
+      _lastGood = (index: _asInt(_currentExtras()['webdavFileIndex']), position: player.position.inMilliseconds / 1000.0);
+      _pausedAt ??= DateTime.now();
+      _pausedItemId = currentItem?.id;
+    } else if (state.processingState == ProcessingState.completed) {
+      _wantPlaying = false;
+      _pausedAt = null;
+      _pausedItemId = null;
+      final duration = player.duration;
+      if (duration != null) {
+        _persist(_currentExtras(), duration.inMilliseconds / 1000.0, DateTime.now());
+      }
+    }
+  }
+
+  /// 退到后台、被系统回收之前调用：把还没落盘的进度补上，并等它真正写完。
+  static Future<void> flush() async {
+    // 已经听过的时长先落盘（后台还在出声的话计时不断开）。
+    WebDavListenLog.flush();
+    if (_dirty && !_loading) {
+      final good = _lastGood;
+      _persist(_currentExtras(), good?.position ?? player.position.inMilliseconds / 1000.0, DateTime.now());
+    }
+    // 进度写盘是异步排队的：等链上所有写入真正完成，flush 才算结束。
+    await WebDavStore.flushWrites();
+  }
+
+  static Map<String, dynamic> _currentExtras() => currentItem?.extras ?? const {};
+
+  static void _persist(Map<String, dynamic> extras, double positionSeconds, DateTime now) {
+    if (extras['sourceType'] != sourceType) return;
+    final bookPath = extras['webdavBookPath'];
+    if (bookPath is! String || bookPath.isEmpty) return;
+    final durationMs = player.duration?.inMilliseconds;
+    final index = _asInt(extras['webdavFileIndex']);
+    _lastSavedAt = now;
+    _lastSavedKey = '$bookPath#$index';
+    _dirty = false;
+    WebDavStore.saveProgress(WebDavProgress(
+      bookPath: bookPath,
+      fileIndex: index,
+      fileName: extras['webdavFileName'] as String? ?? '',
+      filePath: extras['webdavFilePath'] as String? ?? '',
+      positionInFile: positionSeconds,
+      fileDuration: durationMs == null ? 0.0 : durationMs / 1000.0,
+      fileCount: _asInt(extras['webdavFileCount']),
+      partialList: extras['webdavPartial'] == true,
+      updatedAt: now.toIso8601String(),
+    ));
+  }
+
+  static int _asInt(Object? value) => value is num ? value.toInt() : 0;
+}

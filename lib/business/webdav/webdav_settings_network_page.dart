@@ -1,0 +1,109 @@
+import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_network.dart';
+import 'package:echoread/business/webdav/webdav_network_ui.dart';
+import 'package:echoread/business/webdav/webdav_prefs.dart';
+import 'package:echoread/business/webdav/webdav_ui.dart';
+import 'package:easy_localization/easy_localization.dart';
+import 'package:flutter/material.dart';
+
+/// 「网络与流量」子页：网络状态卡、仅 Wi-Fi、蜂窝下载/播放警告。
+/// 逻辑自旧版 `webdav_config_page.dart` 迁移，prefs 键不变。
+class WebDavSettingsNetworkPage extends StatefulWidget {
+  const WebDavSettingsNetworkPage({super.key});
+
+  @override
+  State<WebDavSettingsNetworkPage> createState() => _WebDavSettingsNetworkPageState();
+}
+
+class _WebDavSettingsNetworkPageState extends State<WebDavSettingsNetworkPage> {
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: AppUi.pageBackground(context),
+      appBar: AppBar(
+        backgroundColor: AppUi.pageBackground(context),
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        title: Text('webdav.network_page_title'.tr()),
+      ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(AppUi.gutter, 4, AppUi.gutter, 32),
+        children: [
+          AppCard(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Column(
+              children: [
+                ValueListenableBuilder<WebDavNetworkType>(
+                  valueListenable: WebDavNetwork.status,
+                  builder: (context, type, _) {
+                    final offline = type == WebDavNetworkType.offline;
+                    final accent = offline
+                        ? AppUi.danger(context)
+                        : type == WebDavNetworkType.cellular
+                            ? AppUi.warning(context)
+                            : Theme.of(context).colorScheme.primary;
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+                      child: Row(
+                        children: [
+                          AppIconBox(icon: networkTypeIcon(type), color: accent, size: 36),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('webdav.net_status'.tr(),
+                                    style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500, color: AppUi.textPrimary(context))),
+                                const SizedBox(height: 2),
+                                Text(networkTypeLabel(type),
+                                    style: TextStyle(fontSize: 12, height: 1.4, color: AppUi.textSecondary(context))),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+                _divider(context),
+                AppSwitchRow(
+                  icon: Icons.wifi_rounded,
+                  title: 'webdav.wifi_only'.tr(),
+                  subtitle: 'webdav.wifi_only_sub'.tr(),
+                  value: WebDavPrefs.wifiOnly,
+                  onChanged: (value) {
+                    WebDavPrefs.setWifiOnly(value);
+                    // 开着的话等 Wi-Fi 的任务现在能传了；关掉的话正在传的自动任务该停下来。
+                    WebDavCacheManager.kick();
+                    setState(() {});
+                  },
+                ),
+                _divider(context),
+                AppSwitchRow(
+                  icon: Icons.download_for_offline_outlined,
+                  title: 'webdav.warn_cellular_download'.tr(),
+                  subtitle: 'webdav.warn_cellular_download_sub'.tr(),
+                  value: WebDavPrefs.warnOnCellularDownload,
+                  onChanged: (value) => setState(() => WebDavPrefs.setWarnOnCellularDownload(value)),
+                ),
+                _divider(context),
+                AppSwitchRow(
+                  icon: Icons.play_circle_outline_rounded,
+                  title: 'webdav.warn_cellular_playback'.tr(),
+                  subtitle: 'webdav.warn_cellular_playback_sub'.tr(),
+                  value: WebDavPrefs.warnOnCellularPlayback,
+                  onChanged: (value) => setState(() => WebDavPrefs.setWarnOnCellularPlayback(value)),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _divider(BuildContext context) =>
+      Padding(padding: const EdgeInsets.only(left: 64), child: Divider(height: 1, color: AppUi.divider(context)));
+}

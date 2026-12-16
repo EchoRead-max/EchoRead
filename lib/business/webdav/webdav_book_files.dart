@@ -1,0 +1,297 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:echoread/business/webdav/webdav_sort.dart';
+
+/// 判断目录条目是不是音频、能不能播，以及一本书的播放列表怎么排。
+///
+/// 这里的排序/展开规则是纯函数，不依赖 Flutter，有单元测试盯着；播放、缓存、
+/// 离线重建都必须走这里，不然在线和离线的顺序会对不上。
+
+/// 列表里会显示的音频后缀。
+const Set<String> audioExtensions = {
+  'mp3', 'm4a', 'm4b', 'aac', 'flac', 'wav', 'ogg', 'oga', 'opus', 'wma', 'ape',
+};
+
+/// iOS 的 AVPlayer 解不了的封装格式，列表里直接跳过，免得播到一半卡住。
+const Set<String> audioUnsupportedOnIos = {'ogg', 'oga', 'opus', 'wma', 'ape'};
+
+String extensionOf(String fileName) {
+  final dot = fileName.lastIndexOf('.');
+  if (dot < 0 || dot == fileName.length - 1) return '';
+  return fileName.substring(dot + 1).toLowerCase();
+}
+
+bool isAudioEntry(WebDavEntry entry) {
+  return !entry.isCollection && audioExtensions.contains(extensionOf(entry.name));
+}
+
+/// 能不能放进播放列表。[ios] 传运行平台是否 iOS。
+bool isPlayableEntry(WebDavEntry entry, {required bool ios}) {
+  if (!isAudioEntry(entry)) return false;
+  return !(ios && audioUnsupportedOnIos.contains(extensionOf(entry.name)));
+}
+
+/// 文件名去掉扩展名，用作集名。
+String displayName(String fileName) {
+  final dot = fileName.lastIndexOf('.');
+  return dot > 0 ? fileName.substring(0, dot) : fileName;
+}
+
+/// 目录里能播的音频，保持传入的顺序。
+List<WebDavEntry> audioFilesOf(List<WebDavEntry> entries, {required bool ios}) {
+  return [for (final entry in entries) if (isPlayableEntry(entry, ios: ios)) entry];
+}
+
+/// 按文件名排序（稳定；名字完全一样时按路径，保证每次结果都一样）。
+List<WebDavEntry> sortByName(Iterable<WebDavEntry> entries) {
+  final list = entries.toList();
+  list.sort((a, b) {
+    final byName = compareNames(a.name, b.name);
+    return byName != 0 ? byName : a.hrefPath.compareTo(b.hrefPath);
+  });
+  return list;
+}
+
+/// 目录条目的顺序：文件夹在前，同类的按名字。
+int compareEntries(WebDavEntry a, WebDavEntry b) {
+  if (a.isCollection != b.isCollection) return a.isCollection ? -1 : 1;
+  final byName = compareNames(a.name, b.name);
+  return byName != 0 ? byName : a.hrefPath.compareTo(b.hrefPath);
+}
+
+typedef WebDavLister = Future<List<WebDavEntry>> Function(String path);
+
+/// 播放列表里的一段：书目录里直接放的文件算一组（[title] 为空串），每个第一层
+/// 子文件夹算一组。
+class WebDavBookGroup {
+  const WebDavBookGroup({required this.title, required this.startIndex, required this.count});
+
+  final String title;
+  final int startIndex;
+  final int count;
+}
+
+/// 一本书的完整播放列表。
+class WebDavBookPlaylist {
+  const WebDavBookPlaylist({
+    required this.files,
+    required this.groups,
+    this.failedFolders = 0,
+    this.truncated = false,
+  });
+
+  /// 全书能播的文件，按播放顺序。
+  final List<WebDavEntry> files;
+  final List<WebDavBookGroup> groups;
+
+  /// 没列出来的子文件夹个数（多半是断网或超时）。
+  final int failedFolders;
+
+  /// 子文件夹太多，超过上限没有继续展开。
+  final bool truncated;
+
+  bool get isEmpty => files.isEmpty;
+
+  /// 书目录里没有直接的音频、是从子文件夹展开出来的。
+  bool get isMultiFolder => groups.any((group) => group.title.isNotEmpty);
+}
+
+/// 生成一本书的播放列表。
+///
+/// 书目录里直接有音频：就是这些音频，按名字排。
+/// 没有直接的音频、只有子文件夹（多碟、上下册、每章一个文件夹）：按文件夹名字的顺序
+/// 逐个展开，每个文件夹里先排直接放的音频、再进下一层文件夹，深度优先，全部连成
+/// 一张列表。
+///
+/// [list] 负责列目录（调用方可以接缓存）；[maxFolders]/[maxDepth] 给展开规模封顶，
+/// 防止把一个其实是「分类」的大目录整个铺开。
+Future<WebDavBookPlaylist> buildWebDavPlaylist({
+  required WebDavLister list,
+  required String bookPath,
+  required List<WebDavEntry> topEntries,
+  required bool ios,
+  int maxDepth = 4,
+  int maxFolders = 200,
+  // 换书瞬间旧书还在给播放器供流，4 路并发 PROPFIND 会把 CD2 这类网盘代理
+  // 压到超时（一个目录超时整本书就列不出来）。2 路慢一点但稳得多，时间预算
+  // 由 WebDavPlayback.listBookTimeout(60s) 兜底。
+  int concurrency = 2,
+}) async {
+  // 自己排一遍，不依赖列目录那头返回的先后。
+  final direct = sortByName(audioFilesOf(topEntries, ios: ios));
+  final folders = sortByName(topEntries.where((entry) => entry.isCollection));
+  if (direct.isNotEmpty || folders.isEmpty) {
+    return WebDavBookPlaylist(
+      files: direct,
+      groups: [WebDavBookGroup(title: '', startIndex: 0, count: direct.length)],
+    );
+  }
+
+  final walker = _Walker(list, ios, maxDepth, maxFolders, concurrency);
+  final results = await walker.runAll(folders, (folder) => walker.walk(folder, 1));
+  final files = <WebDavEntry>[];
+  final groups = <WebDavBookGroup>[];
+  for (final result in results) {
+    if (result.files.isEmpty) continue;
+    groups.add(WebDavBookGroup(title: result.title, startIndex: files.length, count: result.files.length));
+    files.addAll(result.files);
+  }
+  return WebDavBookPlaylist(
+    files: files,
+    groups: groups,
+    failedFolders: walker.failed,
+    truncated: walker.truncated,
+  );
+}
+
+/// 离线时把本地已有文件的相对路径排回播放顺序。
+///
+/// 规则和 [buildWebDavPlaylist] 完全一样：每个目录里先排直接放的文件（按名字），
+/// 再按名字顺序进子文件夹。这样断网时从缓存重建出来的列表和在线时逐项一致。
+List<String> orderRelPaths(Iterable<String> relPaths) {
+  final root = _PathNode('', false);
+  for (final relPath in relPaths) {
+    final segments = relPath.split('/').where((segment) => segment.isNotEmpty).toList();
+    if (segments.isEmpty) continue;
+    var node = root;
+    for (var i = 0; i < segments.length; i++) {
+      final isFile = i == segments.length - 1;
+      final child = node.children.putIfAbsent(segments[i], () => _PathNode(segments[i], isFile));
+      if (isFile) child.isFile = true;
+      node = child;
+    }
+  }
+  final ordered = <String>[];
+  void visit(_PathNode dir, String prefix) {
+    final files = dir.children.values.where((node) => node.isFile).toList()
+      ..sort((a, b) => compareNames(a.name, b.name));
+    for (final file in files) {
+      ordered.add('$prefix${file.name}');
+    }
+    final dirs = dir.children.values.where((node) => node.isDirectory).toList()
+      ..sort((a, b) => compareNames(a.name, b.name));
+    for (final sub in dirs) {
+      visit(sub, '$prefix${sub.name}/');
+    }
+  }
+
+  visit(root, '');
+  return ordered;
+}
+
+class _PathNode {
+  _PathNode(this.name, this.isFile);
+
+  final String name;
+  bool isFile;
+  final Map<String, _PathNode> children = {};
+
+  bool get isDirectory => children.isNotEmpty;
+}
+
+class _FolderResult {
+  const _FolderResult(this.title, this.files);
+
+  final String title;
+  final List<WebDavEntry> files;
+}
+
+class _Walker {
+  _Walker(this._list, this._ios, this._maxDepth, this._maxFolders, this._concurrency);
+
+  final WebDavLister _list;
+  final bool _ios;
+  final int _maxDepth;
+  final int _maxFolders;
+  final int _concurrency;
+
+  int _listed = 0;
+  int _running = 0;
+  final List<void Function()> _waiting = [];
+  int failed = 0;
+  bool truncated = false;
+
+  /// 展开一个文件夹：自己的音频在前，下一层文件夹的结果按顺序接在后面。
+  Future<_FolderResult> walk(WebDavEntry folder, int depth) async {
+    if (_listed >= _maxFolders) {
+      truncated = true;
+      return _FolderResult(folder.name, const []);
+    }
+    _listed++;
+    List<WebDavEntry> entries;
+    try {
+      // 只有网络请求占并发名额，等子文件夹的时候不占，否则会互相等死。
+      entries = await _schedule(() => _list(folder.hrefPath));
+    } catch (e) {
+      failed++;
+      return _FolderResult(folder.name, const []);
+    }
+    final own = sortByName(audioFilesOf(entries, ios: _ios));
+    var nested = const <WebDavEntry>[];
+    final subs = sortByName(entries.where((entry) => entry.isCollection)).toList();
+    if (depth < _maxDepth) {
+      final results = await runAll(subs, (sub) => walk(sub, depth + 1));
+      nested = [for (final result in results) ...result.files];
+    } else if (subs.isNotEmpty) {
+      // 到底了但下面还有文件夹：那些章节没载入。不标记的话，不完整的列表会被
+      // 当成整本书拿去缓存和续播。
+      truncated = true;
+    }
+    return _FolderResult(folder.name, [...own, ...nested]);
+  }
+
+  /// 并发跑一批任务，结果按传入顺序返回（不是完成顺序）。
+  Future<List<_FolderResult>> runAll(
+    List<WebDavEntry> folders,
+    Future<_FolderResult> Function(WebDavEntry folder) task,
+  ) async {
+    if (folders.isEmpty) return const [];
+    final results = List<_FolderResult?>.filled(folders.length, null);
+    var next = 0;
+    Future<void> worker() async {
+      while (true) {
+        final index = next++;
+        if (index >= folders.length) break;
+        results[index] = await task(folders[index]);
+      }
+    }
+
+    final workers = math.min(_concurrency, folders.length);
+    await Future.wait([for (var i = 0; i < workers; i++) worker()]);
+    return [for (final result in results) result!];
+  }
+
+  /// 全局并发上限：无论嵌套多深，同时在途的列目录请求不超过 [_concurrency]。
+  Future<List<WebDavEntry>> _schedule(Future<List<WebDavEntry>> Function() job) {
+    final completer = Completer<List<WebDavEntry>>();
+    void start() {
+      _running++;
+      job().then(
+        (entries) {
+          if (!completer.isCompleted) completer.complete(entries);
+        },
+        onError: (Object error, StackTrace stack) {
+          if (!completer.isCompleted) completer.completeError(error, stack);
+        },
+      ).whenComplete(() {
+        _running--;
+        _drain();
+      });
+    }
+
+    if (_running < _concurrency) {
+      start();
+    } else {
+      _waiting.add(start);
+    }
+    return completer.future;
+  }
+
+  void _drain() {
+    while (_running < _concurrency && _waiting.isNotEmpty) {
+      _waiting.removeAt(0)();
+    }
+  }
+}

@@ -1,0 +1,1168 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:echoread/business/events/play_position_event.dart';
+import 'package:echoread/business/events/play_status_event.dart';
+import 'package:echoread/business/player/player.dart';
+import 'package:echoread/business/utils/app_theme.dart';
+import 'package:echoread/business/utils/player_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
+import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_metadata.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:echoread/business/webdav/webdav_playback.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
+import 'package:echoread/main.dart';
+import 'package:audio_service/audio_service.dart';
+import 'package:easy_localization/easy_localization.dart';
+import 'package:flutter/material.dart';
+import 'package:get/get.dart' hide Trans;
+import 'package:just_audio/just_audio.dart';
+
+/// 界面用的颜色、圆角、文案格式。浅色/深色两套，页面只从这里取色，不自己写死。
+class AppUi {
+  AppUi._();
+
+  static const double radius = 18;
+  static const double radiusSmall = 12;
+  static const double gutter = 16;
+
+  static bool isDark(BuildContext context) => Theme.of(context).brightness == Brightness.dark;
+
+  static Color pageBackground(BuildContext context) =>
+      isDark(context) ? const Color(0xFF0E1014) : const Color(0xFFF4F5F9);
+
+  static Color cardColor(BuildContext context) =>
+      isDark(context) ? const Color(0xFF171A20) : Colors.white;
+
+  /// 比卡片再深/浅一层：输入框、进度条轨道。
+  static Color fillColor(BuildContext context) =>
+      isDark(context) ? const Color(0xFF22262E) : const Color(0xFFF0F1F5);
+
+  static Color textPrimary(BuildContext context) =>
+      isDark(context) ? const Color(0xFFF4F5F8) : const Color(0xFF191B20);
+
+  static Color textSecondary(BuildContext context) =>
+      isDark(context) ? const Color(0xFFA9AEB9) : const Color(0xFF666C78);
+
+  static Color textTertiary(BuildContext context) =>
+      isDark(context) ? const Color(0xFF767C89) : const Color(0xFF9AA0AC);
+
+  static Color divider(BuildContext context) =>
+      isDark(context) ? const Color(0xFF262A33) : const Color(0xFFECEEF3);
+
+  static Color success(BuildContext context) =>
+      isDark(context) ? const Color(0xFF5EE39A) : const Color(0xFF18A957);
+
+  static Color warning(BuildContext context) =>
+      isDark(context) ? const Color(0xFFFBC94A) : const Color(0xFFDD8500);
+
+  static Color danger(BuildContext context) =>
+      isDark(context) ? const Color(0xFFFF7B72) : const Color(0xFFE5484D);
+
+  /// 某个颜色的半透明底（标签、选中态）。深色下要多给一点，否则在深底上看不出来。
+  static Color tint(BuildContext context, Color color, [double alpha = 0.12]) {
+    final resolved = isDark(context) ? (alpha * 1.8).clamp(0.0, 1.0) : alpha;
+    return color.withValues(alpha: resolved);
+  }
+
+  static BoxShadow softShadow([Color color = const Color(0xFF2A2F3A)]) =>
+      BoxShadow(color: color.withValues(alpha: 0.07), blurRadius: 16, offset: const Offset(0, 6));
+
+  static BoxDecoration cardDecoration(BuildContext context, {Color? color, double radius = AppUi.radius}) {
+    return BoxDecoration(
+      color: color ?? cardColor(context),
+      borderRadius: BorderRadius.circular(radius),
+      boxShadow: isDark(context) ? null : [softShadow()],
+    );
+  }
+
+  static LinearGradient primaryGradient(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return LinearGradient(
+      begin: Alignment.topLeft,
+      end: Alignment.bottomRight,
+      colors: [AppTheme.tint(primary, 0.06), AppTheme.tint(primary, -0.1)],
+    );
+  }
+
+  // -------------------------------------------------------------- 文案格式
+
+  /// 不足 1 小时 `mm:ss`，否则 `h:mm:ss`。
+  static String formatDuration(Duration duration) {
+    final total = math.max(0, duration.inSeconds);
+    final hours = total ~/ 3600;
+    final minutes = ((total % 3600) ~/ 60).toString().padLeft(2, '0');
+    final seconds = (total % 60).toString().padLeft(2, '0');
+    return hours > 0 ? '$hours:$minutes:$seconds' : '$minutes:$seconds';
+  }
+
+  static String formatSeconds(double seconds) =>
+      formatDuration(Duration(milliseconds: (seconds * 1000).round()));
+
+  static String formatBytes(int bytes) {
+    if (bytes <= 0) return '0 MB';
+    final mb = bytes / (1024 * 1024);
+    if (mb < 1) return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    if (mb < 1024) return '${mb.toStringAsFixed(mb < 10 ? 1 : 0)} MB';
+    return '${(mb / 1024).toStringAsFixed(2)} GB';
+  }
+
+  /// `2×` / `1.5×`
+  static String formatSpeed(double speed) => speed == speed.roundToDouble() ? '${speed.toInt()}×' : '$speed×';
+
+  // ---------------------------------------------------------------- 按钮
+
+  static ButtonStyle secondaryButton(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return OutlinedButton.styleFrom(
+      foregroundColor: primary,
+      side: BorderSide(color: primary.withValues(alpha: 0.45)),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    );
+  }
+
+  static InputDecoration inputDecoration(
+    BuildContext context, {
+    required String label,
+    String? hint,
+    Widget? prefixIcon,
+    Widget? suffixIcon,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    final border = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(14),
+      borderSide: BorderSide(color: scheme.outlineVariant),
+    );
+    return InputDecoration(
+      labelText: label,
+      hintText: hint,
+      prefixIcon: prefixIcon,
+      suffixIcon: suffixIcon,
+      isDense: true,
+      filled: true,
+      fillColor: fillColor(context),
+      labelStyle: TextStyle(color: textSecondary(context)),
+      floatingLabelStyle: TextStyle(color: scheme.primary, fontWeight: FontWeight.w600),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+      enabledBorder: border,
+      border: border,
+      focusedBorder: border.copyWith(borderSide: BorderSide(color: scheme.primary, width: 1.6)),
+    );
+  }
+}
+
+/// 卡片容器。[onTap] 不为空时带水波纹。
+class AppCard extends StatelessWidget {
+  const AppCard({
+    super.key,
+    required this.child,
+    this.padding,
+    this.margin,
+    this.onTap,
+    this.color,
+    this.radius = AppUi.radius,
+  });
+
+  final Widget child;
+  final EdgeInsetsGeometry? padding;
+  final EdgeInsetsGeometry? margin;
+  final VoidCallback? onTap;
+  final Color? color;
+  final double radius;
+
+  @override
+  Widget build(BuildContext context) {
+    final borderRadius = BorderRadius.circular(radius);
+    final resolvedColor = color ?? AppUi.cardColor(context);
+    return Padding(
+      padding: margin ?? EdgeInsets.zero,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: borderRadius,
+          boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
+        ),
+        child: Material(
+          color: resolvedColor,
+          borderRadius: borderRadius,
+          clipBehavior: Clip.antiAlias,
+          child: onTap == null
+              ? Padding(padding: padding ?? const EdgeInsets.all(16), child: child)
+              : InkWell(
+                  onTap: onTap,
+                  child: Padding(padding: padding ?? const EdgeInsets.all(16), child: child),
+                ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 分组标题：粗体小标题 + 右侧灰色数量。
+class AppSectionTitle extends StatelessWidget {
+  const AppSectionTitle(this.title, {super.key, this.trailing, this.action});
+
+  final String title;
+  final String? trailing;
+  final Widget? action;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 10),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+            ),
+          ),
+          if (trailing != null)
+            Text(trailing!, style: TextStyle(fontSize: 12.5, color: AppUi.textTertiary(context))),
+          ?action,
+        ],
+      ),
+    );
+  }
+}
+
+/// 小标签：彩色字 + 同色浅底。
+class AppChip extends StatelessWidget {
+  const AppChip(this.text, {super.key, required this.color, this.icon});
+
+  final String text;
+  final Color color;
+  final IconData? icon;
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = this.icon;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(color: AppUi.tint(context, color), borderRadius: BorderRadius.circular(20)),
+      // 图标和字写成一段富文本，而不是「图标 + 文字」横排：字太长时自己换行，
+      // 不会把外面的布局撑破。
+      child: Text.rich(
+        TextSpan(
+          children: [
+            if (icon != null)
+              WidgetSpan(
+                alignment: PlaceholderAlignment.middle,
+                child: Padding(padding: const EdgeInsets.only(right: 4), child: Icon(icon, size: 13, color: color)),
+              ),
+            TextSpan(text: text),
+          ],
+        ),
+        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: color),
+      ),
+    );
+  }
+}
+
+/// 行首的圆角方块图标。
+class AppIconBox extends StatelessWidget {
+  const AppIconBox({super.key, required this.icon, required this.color, this.size = 40});
+
+  final IconData icon;
+  final Color color;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(color: AppUi.tint(context, color), borderRadius: BorderRadius.circular(size * 0.3)),
+      child: Icon(icon, size: size * 0.55, color: color),
+    );
+  }
+}
+
+/// 居中的空状态/错误状态：图标 + 一句话 + 可选按钮。
+class AppStateView extends StatelessWidget {
+  const AppStateView({
+    super.key,
+    required this.icon,
+    required this.message,
+    this.actionLabel,
+    this.onAction,
+  });
+
+  final IconData icon;
+  final String message;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    final action = onAction;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 84,
+              height: 84,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [AppUi.tint(context, primary, 0.3), AppUi.tint(context, primary, 0.08)],
+                ),
+              ),
+              child: Icon(icon, size: 38, color: primary),
+            ),
+            const SizedBox(height: 18),
+            Text(
+              message,
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, height: 1.5, color: AppUi.textSecondary(context)),
+            ),
+            if (action != null && actionLabel != null) ...[
+              const SizedBox(height: 20),
+              OutlinedButton(style: AppUi.secondaryButton(context), onPressed: action, child: Text(actionLabel!)),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 没有封面时的占位：主色渐变 + 书名首字。
+class CoverPlaceholder extends StatelessWidget {
+  const CoverPlaceholder({super.key, this.label = '', this.iconSize = 32});
+
+  final String label;
+  final double iconSize;
+
+  @override
+  Widget build(BuildContext context) {
+    final primary = Theme.of(context).colorScheme.primary;
+    final runes = label.trim().runes;
+    final initial = runes.isEmpty ? '' : String.fromCharCode(runes.first);
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [AppUi.tint(context, primary, 0.34), AppUi.tint(context, primary, 0.1)],
+        ),
+      ),
+      alignment: Alignment.center,
+      child: initial.isEmpty
+          ? Icon(Icons.headphones, size: iconSize, color: primary.withValues(alpha: 0.5))
+          : Text(
+              initial,
+              style: TextStyle(
+                fontSize: iconSize * 1.2,
+                fontWeight: FontWeight.w700,
+                color: primary.withValues(alpha: 0.6),
+              ),
+            ),
+    );
+  }
+}
+
+class _CoverQueue {
+  _CoverQueue._();
+
+  /// 同时最多 2 个：书架一屏十几本书，不限流的话会同时对服务器发起十几个请求。
+  static const int _limit = 2;
+  static final List<Future<void> Function()> _pending = [];
+  static int _running = 0;
+
+  static void run(Future<void> Function() task) {
+    _pending.add(task);
+    _drain();
+  }
+
+  static void _drain() {
+    while (_running < _limit && _pending.isNotEmpty) {
+      final task = _pending.removeAt(0);
+      _running++;
+      task().whenComplete(() {
+        _running--;
+        _drain();
+      });
+    }
+  }
+}
+
+/// 书封面，按优先级取：刮削到的网络封面 → 书目录里的图片（本地留一份）→ 占位。
+///
+/// 每本书的封面在哪个文件，第一次用到时查一次目录并记住（[WebDavStore.saveCoverHref]），
+/// 之后的封面字节存到本地磁盘，再打开书架不用重新下载，离线也有图。
+class BookCover extends StatefulWidget {
+  const BookCover({
+    super.key,
+    required this.bookPath,
+    this.config,
+    this.metaCoverUrl = '',
+    this.label = '',
+    this.radius = AppUi.radiusSmall,
+    this.iconSize = 32,
+    this.progressFraction,
+  });
+
+  final String bookPath;
+  final WebDavConfig? config;
+  final String metaCoverUrl;
+  final String label;
+  final double radius;
+  final double iconSize;
+
+  /// 整本收听比例 0~1 的进度角标：null 或 <=0 不显示；>=1 显示「完」完成态；
+  /// 否则右下角显示整型百分比。风格与现有离线角标一致，未听的书不传即可。
+  final double? progressFraction;
+
+  /// 书架重新扫描成功后调用：上次因为断网失败的书再试一次。
+  static void resetFailures() => _BookCoverState._failed.clear();
+
+  @override
+  State<BookCover> createState() => _BookCoverState();
+}
+
+class _BookCoverState extends State<BookCover> {
+  /// 本次运行期里取不到封面的书。不记的话，列表每次滚到这本书都会重新发一次失败的请求。
+  static final Set<String> _failed = {};
+
+  /// 正在下载的封面，同一路径共用一个任务。
+  static final Map<String, Future<File?>> _inflight = {};
+
+  File? _file;
+
+  /// 上次加载时用户自定义封面的版本号：变了（刚选了新封面）就强制重载。
+  int _customRev = -1;
+  bool _started = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void didUpdateWidget(covariant BookCover oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final customRev = WebDavStore.customCoverVersionOf(widget.bookPath);
+    if (oldWidget.bookPath != widget.bookPath || customRev != _customRev) {
+      _file = null;
+      _started = false;
+      _start();
+    }
+  }
+
+  void _start() {
+    if (_started) return;
+    _started = true;
+    _customRev = WebDavStore.customCoverVersionOf(widget.bookPath);
+    unawaited(_loadLocal());
+  }
+
+  Future<void> _loadLocal() async {
+    // 用户亲手选的封面优先级最高（自定义封面是用户数据，不依赖服务器和刮削）。
+    final customPath = await WebDavStore.loadCustomCover(widget.bookPath);
+    if (customPath != null) {
+      if (!mounted) return;
+      setState(() => _file = File(customPath));
+      return;
+    }
+    final saved = WebDavStore.loadCoverHref(widget.bookPath);
+    if (saved == null) {
+      // 还不知道这本书的目录里有没有图：限流后台查一次并记下来。
+      _CoverQueue.run(() async {
+        if (!mounted) return;
+        final href = await _resolveHref();
+        if (href != null && mounted) await _loadHref(href);
+      });
+      return;
+    }
+    await _loadHref(saved);
+  }
+
+  Future<void> _loadHref(String href) async {
+    if (href == WebDavStore.noCover || _failed.contains(widget.bookPath)) return;
+    final file = await WebDavCacheManager.cachedCoverFile(href);
+    if (!mounted) return;
+    if (file != null) {
+      setState(() => _file = file);
+      return;
+    }
+    final bookPath = widget.bookPath;
+    _CoverQueue.run(() async {
+      if (!mounted) return;
+      final saved = await _fetchCover(widget.config, href);
+      if (!mounted) return;
+      if (saved == null) {
+        _failed.add(bookPath);
+        return;
+      }
+      setState(() => _file = saved);
+    });
+  }
+
+  /// 取封面字节并落盘；失败返回 null。
+  static Future<File?> _fetchCover(WebDavConfig? config, String href) {
+    final pending = _inflight[href];
+    if (pending != null) return pending;
+    final future = () async {
+      try {
+        if (config == null) return null;
+        final bytes = await WebDavApi(config).downloadBytes(href, maxBytes: 6 * 1024 * 1024);
+        if (bytes == null) return null;
+        return await WebDavCacheManager.saveCoverBytes(href, bytes);
+      } finally {
+        _inflight.remove(href);
+      }
+    }();
+    _inflight[href] = future;
+    return future;
+  }
+
+  /// 列一次书目录，找出封面文件并把结果（包括「没有封面」）记住。
+  Future<String?> _resolveHref() async {
+    final config = widget.config;
+    final bookPath = widget.bookPath;
+    if (config == null) return null;
+    try {
+      final entries = await WebDavDirCache.list(WebDavApi(config), bookPath);
+      final cover = WebDavPlayback.pickCoverEntry(entries);
+      WebDavStore.saveCoverHref(bookPath, cover?.hrefPath ?? WebDavStore.noCover);
+      return cover?.hrefPath;
+    } catch (e) {
+      _failed.add(bookPath);
+      return null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final borderRadius = BorderRadius.circular(widget.radius);
+    final scraped = widget.metaCoverUrl.trim();
+    final davCover = ClipRRect(borderRadius: borderRadius, child: _davCover());
+    final cover = scraped.isEmpty
+        ? davCover
+        : ClipRRect(
+            borderRadius: borderRadius,
+            child: Image.network(
+              scraped,
+              // 豆瓣这类图床有防盗链，要带 Referer。
+              headers: WebDavMetadata.coverHeaders(scraped),
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => davCover,
+            ),
+          );
+    // 未听（null/0/NaN）不占角标；听完显示「完」；在听显示整型百分比。
+    final fraction = widget.progressFraction;
+    if (fraction == null || fraction.isNaN || fraction <= 0) return cover;
+    final finished = fraction >= 1;
+    return ClipRRect(
+      borderRadius: borderRadius,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          cover,
+          Positioned(
+            right: 6,
+            bottom: 6,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.55),
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Text(
+                finished ? 'webdav.cover_finished'.tr() : '${(fraction * 100).round()}%',
+                style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.white),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _davCover() {
+    final file = _file;
+    if (file == null) return CoverPlaceholder(label: widget.label, iconSize: widget.iconSize);
+    return Image.file(
+      file,
+      fit: BoxFit.cover,
+      // 书架一屏几十张图，按显示尺寸解码，别把 3000px 的扫描图整张读进内存。
+      cacheWidth: 480,
+      errorBuilder: (_, _, _) => CoverPlaceholder(label: widget.label, iconSize: widget.iconSize),
+    );
+  }
+}
+
+/// 进度条/拖动条。拖动时只改显示，松手才 seek：边拖边 seek 会让流媒体不停重新缓冲。
+class AppSeekBar extends StatefulWidget {
+  const AppSeekBar({
+    super.key,
+    required this.duration,
+    required this.position,
+    required this.buffered,
+    required this.onSeek,
+    this.activeColor,
+    this.trackColor,
+    this.height = 34,
+  });
+
+  final Duration duration;
+  final Duration position;
+
+  /// 已经缓冲到的位置。
+  final Duration buffered;
+  final ValueChanged<Duration> onSeek;
+  final Color? activeColor;
+  final Color? trackColor;
+  final double height;
+
+  @override
+  State<AppSeekBar> createState() => _AppSeekBarState();
+}
+
+class _AppSeekBarState extends State<AppSeekBar> {
+  /// 拖动中的目标位置（毫秒）；不为 null 时进度条显示它而不是真实播放位置。
+  double? _dragMs;
+
+  double get _maxMs => math.max(1.0, widget.duration.inMilliseconds.toDouble());
+
+  double _msAt(Offset local, double width) => (local.dx / math.max(1.0, width)).clamp(0.0, 1.0) * _maxMs;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = widget.activeColor ?? Theme.of(context).colorScheme.primary;
+    final track = widget.trackColor ?? active.withValues(alpha: 0.18);
+    final shownMs = math.min(_dragMs ?? widget.position.inMilliseconds.toDouble(), _maxMs);
+    final shownFactor = (shownMs / _maxMs).clamp(0.0, 1.0);
+    final bufferedFactor = (widget.buffered.inMilliseconds / _maxMs).clamp(0.0, 1.0);
+    final dragging = _dragMs != null;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        return Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerDown: (event) => setState(() => _dragMs = _msAt(event.localPosition, width)),
+          onPointerMove: (event) => setState(() => _dragMs = _msAt(event.localPosition, width)),
+          onPointerUp: (event) {
+            widget.onSeek(Duration(milliseconds: _msAt(event.localPosition, width).round()));
+            setState(() => _dragMs = null);
+          },
+          onPointerCancel: (_) => setState(() => _dragMs = null),
+          child: SizedBox(
+            height: widget.height,
+            child: Center(
+              child: SizedBox(
+                height: 5,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Container(
+                      decoration: BoxDecoration(color: track, borderRadius: BorderRadius.circular(3)),
+                    ),
+                    FractionallySizedBox(
+                      widthFactor: bufferedFactor,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: active.withValues(alpha: 0.3),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                    ),
+                    FractionallySizedBox(
+                      widthFactor: shownFactor,
+                      child: Container(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(colors: [active.withValues(alpha: 0.7), active]),
+                          borderRadius: BorderRadius.circular(3),
+                        ),
+                      ),
+                    ),
+                    // 圆钮跟着进度走；拖动时放大。
+                    FractionallySizedBox(
+                      widthFactor: shownFactor,
+                      child: Align(
+                        alignment: Alignment.centerRight,
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 140),
+                          width: dragging ? 20 : 14,
+                          height: dragging ? 20 : 14,
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            shape: BoxShape.circle,
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.25),
+                                blurRadius: dragging ? 10 : 5,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 播放中的三根跳条；暂停时静止。
+class PlayingIndicator extends StatefulWidget {
+  const PlayingIndicator({super.key, required this.playing, this.color});
+
+  final bool playing;
+  final Color? color;
+
+  @override
+  State<PlayingIndicator> createState() => _PlayingIndicatorState();
+}
+
+class _PlayingIndicatorState extends State<PlayingIndicator> with SingleTickerProviderStateMixin {
+  late final AnimationController _controller =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 900));
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(covariant PlayingIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _sync();
+  }
+
+  void _sync() {
+    if (widget.playing) {
+      if (!_controller.isAnimating) _controller.repeat();
+    } else {
+      _controller.stop();
+      _controller.value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.color ?? Theme.of(context).colorScheme.primary;
+    return AnimatedBuilder(
+      animation: _controller,
+      builder: (context, _) {
+        final phase = _controller.value * 2 * math.pi;
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            for (var i = 0; i < 3; i++) ...[
+              if (i > 0) const SizedBox(width: 2),
+              Container(
+                width: 3,
+                height: 4 + 10 * (0.5 + 0.5 * math.sin(phase + i * 1.3)),
+                decoration: BoxDecoration(color: color, borderRadius: BorderRadius.circular(2)),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 底部迷你播放条：有内容载入播放器时显示，点一下回到播放页。
+class WebDavMiniPlayer extends StatefulWidget {
+  const WebDavMiniPlayer({super.key});
+
+  @override
+  State<WebDavMiniPlayer> createState() => _WebDavMiniPlayerState();
+}
+
+class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
+  StreamSubscription<PlayStatusEvent>? _statusSub;
+  StreamSubscription<PlayPositionEvent>? _positionSub;
+  MediaItem? _item;
+  String _positionText = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _item = PlayerUtils.getCurrentMediaItem();
+    _positionText = AppUi.formatDuration(player.position);
+    _statusSub = eventBus.on<PlayStatusEvent>().listen((_) => _refreshItem());
+    _positionSub = eventBus.on<PlayPositionEvent>().listen((event) {
+      // 播放进度一秒变一次就够了，别跟着进度流每帧重建。
+      final text = AppUi.formatSeconds(event.currentSyncDuration ?? 0);
+      if (text == _positionText || !mounted) return;
+      setState(() => _positionText = text);
+    });
+  }
+
+  void _refreshItem() {
+    if (!mounted) return;
+    setState(() => _item = PlayerUtils.getCurrentMediaItem());
+  }
+
+  void _togglePlay() {
+    // 播完后 playing 仍是 true、play() 不重启：回卷到开头重播。
+    if (player.processingState == ProcessingState.completed) {
+      WebDavPlayback.noteUserPlay();
+      unawaited(WebDavPlayback.replayFromStart());
+      return;
+    }
+    if (player.playing) {
+      WebDavPlayback.noteUserPause();
+      player.pause();
+      return;
+    }
+    WebDavPlayback.noteUserPlay();
+    unawaited(player.play());
+  }
+
+  @override
+  void dispose() {
+    _statusSub?.cancel();
+    _positionSub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final item = _item;
+    if (item == null) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
+    final coverUrl = item.artUri?.toString() ?? '';
+    final album = item.album?.trim() ?? '';
+    final playing = player.playing && player.processingState != ProcessingState.completed;
+    final radius = BorderRadius.circular(20);
+
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+      child: GestureDetector(
+        onTap: () => Get.to<void>(() => const Player()),
+        child: Container(
+          // 只给下限：系统字号调大时两行字会变高，写死高度会被裁掉。
+          constraints: const BoxConstraints(minHeight: 62),
+          padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
+          decoration: BoxDecoration(
+            color: AppUi.cardColor(context),
+            borderRadius: radius,
+            border: Border.all(color: AppUi.divider(context)),
+            boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
+          ),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: coverUrl.isEmpty
+                      ? const CoverPlaceholder(iconSize: 20)
+                      : Image.network(
+                          coverUrl,
+                          headers: item.artHeaders,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
+                        ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                // 必须 min：bottomNavigationBar 槽位给的高度上限是整屏那么高，
+                // 默认 max 会有多少占多少，播放条就被撑成整屏幕布、盖住整个书架
+                // （真机表现：回首页看到「白页 + 悬在屏幕正中的播放条」）。
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      album.isNotEmpty ? album : item.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${item.title} · $_positionText',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                tooltip: 'player.next'.tr(),
+                onPressed: player.hasNext ? player.seekToNext : null,
+                icon: Icon(Icons.skip_next_rounded, color: AppUi.textPrimary(context)),
+              ),
+              const SizedBox(width: 4),
+              GestureDetector(
+                onTap: _togglePlay,
+                child: Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(gradient: AppUi.primaryGradient(context), shape: BoxShape.circle),
+                  child: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: scheme.onPrimary, size: 26),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------------ 弹层
+
+/// 统一风格的底部弹层。
+Future<T?> showAppSheet<T>(
+  BuildContext context, {
+  required WidgetBuilder builder,
+  bool isScrollControlled = false,
+}) {
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: isScrollControlled,
+    useSafeArea: true,
+    backgroundColor: AppUi.cardColor(context),
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+    clipBehavior: Clip.antiAlias,
+    builder: builder,
+  );
+}
+
+class AppSheetHeader extends StatelessWidget {
+  const AppSheetHeader(this.title, {super.key, this.subtitle});
+
+  final String title;
+  final String? subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final subtitle = this.subtitle;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context))),
+          if (subtitle != null) ...[
+            const SizedBox(height: 4),
+            Text(subtitle, style: TextStyle(fontSize: 12.5, height: 1.5, color: AppUi.textSecondary(context))),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class AppSheetAction {
+  const AppSheetAction({required this.icon, required this.label, required this.onTap, this.color});
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  /// 不传就是主题色。
+  final Color? color;
+}
+
+/// 操作菜单（长按书、文件夹时弹）。
+Future<void> showAppActionSheet(BuildContext context, {String? title, required List<AppSheetAction> actions}) {
+  return showAppSheet<void>(
+    context,
+    builder: (sheetContext) => SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (title != null) AppSheetHeader(title),
+          for (final action in actions)
+            ListTile(
+              leading: Icon(action.icon, color: action.color),
+              title: Text(
+                action.label,
+                style: TextStyle(fontSize: 15, color: action.color ?? AppUi.textPrimary(context)),
+              ),
+              onTap: () {
+                Navigator.of(sheetContext).pop();
+                action.onTap();
+              },
+            ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    ),
+  );
+}
+
+/// 主色渐变按钮。
+class AppGradientButton extends StatelessWidget {
+  const AppGradientButton({super.key, required this.label, required this.onTap, this.icon, this.expand = true});
+
+  final String label;
+  final VoidCallback? onTap;
+  final IconData? icon;
+
+  /// 占满一行；false 时按内容宽度。
+  final bool expand;
+
+  @override
+  Widget build(BuildContext context) {
+    final onPrimary = Theme.of(context).colorScheme.onPrimary;
+    const radius = 14.0;
+    final button = Material(
+      color: Colors.transparent,
+      child: Ink(
+        decoration: BoxDecoration(
+          gradient: AppUi.primaryGradient(context),
+          borderRadius: BorderRadius.circular(radius),
+          boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
+        ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(radius),
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+            child: Row(
+              mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (icon != null) ...[Icon(icon, size: 20, color: onPrimary), const SizedBox(width: 8)],
+                Text(
+                  label,
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: onPrimary),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    return expand ? SizedBox(width: double.infinity, child: button) : button;
+  }
+}
+
+/// 设置行：图标 + 标题/副标题 + 开关。点整行也能切换。
+class AppSwitchRow extends StatelessWidget {
+  const AppSwitchRow({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.value,
+    required this.onChanged,
+    this.subtitle,
+    this.iconColor,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  /// 不传就是主题色。
+  final Color? iconColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: () => onChanged(!value),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+        child: Row(
+          children: [
+            _leading(context, icon, iconColor ?? Theme.of(context).colorScheme.primary),
+            const SizedBox(width: 12),
+            Expanded(child: _titleBlock(context, title, subtitle)),
+            Switch(value: value, onChanged: onChanged),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 设置行：图标 + 标题/副标题 + 箭头（或右侧文字）。
+class AppNavRow extends StatelessWidget {
+  const AppNavRow({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.onTap,
+    this.subtitle,
+    this.trailingText,
+    this.iconColor,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final VoidCallback onTap;
+  final String? trailingText;
+  final Color? iconColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final text = trailingText;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+        child: Row(
+          children: [
+            _leading(context, icon, iconColor ?? Theme.of(context).colorScheme.primary),
+            const SizedBox(width: 12),
+            Expanded(child: _titleBlock(context, title, subtitle)),
+            const SizedBox(width: 8),
+            if (text != null)
+              Text(text, style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
+            Icon(Icons.chevron_right_rounded, color: AppUi.textTertiary(context)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Widget _titleBlock(BuildContext context, String title, String? subtitle) {
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Text(title, style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500, color: AppUi.textPrimary(context))),
+      if (subtitle != null) ...[
+        const SizedBox(height: 2),
+        Text(subtitle, style: TextStyle(fontSize: 12, height: 1.4, color: AppUi.textSecondary(context))),
+      ],
+    ],
+  );
+}
+
+Widget _leading(BuildContext context, IconData icon, Color color) =>
+    AppIconBox(icon: icon, color: color, size: 36);

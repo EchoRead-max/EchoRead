@@ -1,0 +1,1606 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:echoread/business/utils/log_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
+import 'package:echoread/business/webdav/webdav_book_files.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:echoread/business/webdav/webdav_network.dart';
+import 'package:echoread/business/webdav/webdav_prefs.dart';
+import 'package:echoread/business/webdav/webdav_sort.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
+import 'package:event_bus/event_bus.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
+
+/// 缓存进度事件：每缓存完一个文件发一次，整个任务结束时 [finished] 为 true。
+class WebDavCacheEvent {
+  final String bookPath;
+  final int done;
+  final int total;
+  final bool finished;
+
+  /// 这个任务里下不下来、被跳过的文件个数（服务器上没了、没权限）。
+  final int failed;
+
+  const WebDavCacheEvent({
+    required this.bookPath,
+    required this.done,
+    required this.total,
+    required this.finished,
+    this.failed = 0,
+  });
+}
+
+/// 一本书的缓存情况。
+class WebDavCacheSummary {
+  const WebDavCacheSummary({required this.cached, required this.total, this.partialBytes = 0});
+
+  /// 已经缓存完整的文件数。
+  final int cached;
+
+  /// 整本书的文件数；清单里没记过（旧版缓存）时为 null。
+  final int? total;
+
+  final int partialBytes;
+
+  bool get isComplete => total != null && cached >= total!;
+}
+
+/// 下载任务为什么还没在传。
+enum WebDavDownloadWait {
+  /// 正在传。
+  none,
+
+  /// 排在别的任务后面。
+  turn,
+
+  /// 「仅自动在 Wi-Fi 下缓存」开着，现在是移动网络：回到 Wi-Fi 再接着传。
+  wifi,
+
+  /// 现在没有网络：联网后接着传。
+  network,
+}
+
+/// 下载进度快照。
+class WebDavDownloadProgress {
+  final String bookPath;
+  final String bookName;
+  final int done;
+  final int total;
+
+  /// 没在传的原因；正在传或者马上轮到时为 [WebDavDownloadWait.none]。
+  final WebDavDownloadWait waiting;
+
+  const WebDavDownloadProgress({
+    required this.bookPath,
+    required this.bookName,
+    required this.done,
+    required this.total,
+    this.waiting = WebDavDownloadWait.none,
+  });
+
+  bool get isWaiting => waiting != WebDavDownloadWait.none;
+}
+
+/// 一本已缓存的书（缓存管理页用）。
+class WebDavCachedBook {
+  final String bookPath;
+  final String bookName;
+  final String dirPath;
+
+  /// 这份缓存属于哪个书库（scopeKey）；旧版平铺、还没迁移的为 null。
+  final String? scopeKey;
+
+  /// 已经缓存完整的文件数。
+  final int fileCount;
+
+  /// 已经缓存完整的文件一共占多少字节。
+  final int totalBytes;
+
+  /// 没传完的残片占多少字节（下载中途取消、断网留下的）。
+  final int partialBytes;
+
+  /// 整本书的文件数；清单里没记过时为 null。
+  final int? total;
+
+  /// 整本都在本地了。
+  bool get isComplete => total != null && fileCount >= total!;
+
+  const WebDavCachedBook({
+    required this.bookPath,
+    required this.bookName,
+    required this.dirPath,
+    required this.fileCount,
+    required this.totalBytes,
+    this.scopeKey,
+    this.partialBytes = 0,
+    this.total,
+  });
+}
+
+enum _AbortReason { cancelled, interrupted }
+
+enum _FileResult { ok, cancelled, interrupted, failed }
+
+enum _RunOutcome { done, cancelled, interrupted }
+
+class _DownloadJob {
+  _DownloadJob({
+    required this.config,
+    required this.scopeKey,
+    required this.bookPath,
+    required this.bookName,
+    required List<WebDavEntry> files,
+    required this.manual,
+    required this.priorityStartIndex,
+  }) : files = List<WebDavEntry>.unmodifiable(files);
+
+  WebDavConfig config;
+
+  /// 这份配置对应的书库隔离键（服务器/根路径/账号）：缓存目录、队列去重、
+  /// 进度记录都按它区分，两台服务器同路径的书互不串扰。
+  final String scopeKey;
+
+  final String bookPath;
+  String bookName;
+  List<WebDavEntry> files;
+
+  /// 队列去重、进度记录用的复合键。
+  String get key => '$scopeKey|$bookPath';
+
+  /// 用户在界面上点的（不受「自动缓存」「仅 Wi-Fi」限制）。
+  bool manual;
+
+  /// 这个下标之后的文件先下：听完当前这集时下一集大概率已经就绪。
+  int priorityStartIndex;
+
+  /// 这一轮运行「已经停了」的信号。每一轮开始时换新的（[beginRun]）：中断重试后
+  /// 任务对象会再跑一轮，删除流程等的是当前这一轮，不是上一轮早已完成的旧信号。
+  Completer<void> _settled = Completer<void>();
+
+  Completer<void> get settled => _settled;
+
+  /// 开始一轮新的运行：上一轮的完成信号作废。
+  void beginRun() => _settled = Completer<void>();
+
+  /// 中止请求。记在任务对象上而不是按书名记：取消后马上重新加进来的新任务
+  /// 不该被旧任务的取消标记误伤。
+  _AbortReason? abortReason;
+
+  final List<void Function()> _abortListeners = [];
+
+  /// 断断续续被打断了几次。次数太多就不再自动重试。
+  int interruptions = 0;
+
+  /// 最早什么时候可以再试（重试退避）。
+  DateTime? notBefore;
+
+  /// 这次运行里下不下来的文件数。
+  int failedFiles = 0;
+
+  bool get isCancelled => abortReason == _AbortReason.cancelled;
+
+  void abort(_AbortReason reason) {
+    if (abortReason != null) return;
+    abortReason = reason;
+    for (final listener in List<void Function()>.of(_abortListeners)) {
+      try {
+        listener();
+      } catch (e) {
+        LogUtils.loge('WEBDAV', 'abort listener failed: $e');
+      }
+    }
+  }
+}
+
+/// WebDAV 本地缓存。
+///
+/// 存储：`<Cache>/webdav_cache/<scopeKey>/<djb2>_<书名>/`——书目录按书库身份
+/// （服务器/根路径/账号，见 [WebDavApi.scopeKey]）分层，两台服务器同路径的书
+/// 各存各的。书目录里的相对路径原样保留（`CD2/03.mp3` 就落在 `CD2/03.mp3`），
+/// 另有一个 `manifest.json` 记录书信息和每个文件。认文件一律用相对书目录的
+/// 路径，不用文件名——多碟的书每张碟都有 `01.mp3`。
+/// 旧版平铺在根下的书目录首次访问时整体迁入当前书库的子目录（迁不动的留原地）。
+///
+/// 下载走一个全局串行队列：同一时刻只传一个文件，不和正在播放的流抢带宽；正在
+/// 播放的书插队到最前。文件先写 `.part`，支持 Range 续传，传完再改名。
+///
+/// 断网、或者「仅 Wi-Fi」开着时切到了移动网络：任务不丢，停在原地排队，网络回来
+/// 后从断点接着传。
+class WebDavCacheManager {
+  WebDavCacheManager._();
+
+  static const int _manifestVersion = 2;
+  static const String _manifestName = 'manifest.json';
+  static const String _manifestTmpName = 'manifest.json.tmp';
+  static const String _partSuffix = '.part';
+
+  /// 书目录里的封面图单独放一个目录：清空缓存时一起删，但不会被当成一本已缓存的书。
+  static const String _coversDirName = 'webdav_covers';
+
+  /// 正文超过这个时长没收到任何数据，就当作连接已死。iOS 把 App 挂起后连接会
+  /// 静默失效，不设这个超时下载会永远挂着。
+  static const Duration _stallTimeout = Duration(seconds: 45);
+
+  /// 续传前把残片截到这个粒度的整数倍，丢掉上次被杀时可能没写完整的尾巴。
+  static const int _resumeBlock = 256 * 1024;
+
+  /// 传到一半被打断后的重试间隔。总共最多重试这么多次，免得网络看着是好的、
+  /// 实际不通的时候在那里空转。
+  static const List<Duration> _retryDelays = [
+    Duration(seconds: 3),
+    Duration(seconds: 10),
+    Duration(seconds: 30),
+    Duration(seconds: 60),
+  ];
+
+  /// 实际生效的重试间隔。测试里改短。
+  @visibleForTesting
+  static List<Duration> retryDelays = _retryDelays;
+
+  /// 等网络的任务隔多久自己再看一眼（正常靠网络状态变化来叫醒）。
+  static const Duration _pollInterval = Duration(seconds: 30);
+
+  /// 删除缓存时最多等正在传的任务这么久。
+  static const Duration _abortWait = Duration(seconds: 10);
+
+  /// 单个路径段的名字上限。APFS 一段最多 255 字节，中文一个字占 3 个。
+  static const int _maxSegmentBytes = 200;
+
+  static EventBus? _eventBus;
+  static String? _cacheRootPath;
+  static final List<_DownloadJob> _queue = [];
+  static _DownloadJob? _active;
+  static bool _pumping = false;
+  static Timer? _wakeTimer;
+  static final Map<String, List<int>> _progress = {};
+  static bool _listeningNetwork = false;
+
+  /// 测试用：把缓存根目录指到临时目录，不碰 path_provider。
+  @visibleForTesting
+  static String? cacheRootOverride;
+
+  static void bindEventBus(EventBus bus) {
+    _eventBus = bus;
+  }
+
+  // ---------------------------------------------------------------- 路径
+
+  static String _join(String dir, String name) => '$dir${Platform.pathSeparator}$name';
+
+  static String _baseName(String path) {
+    final index = path.lastIndexOf(Platform.pathSeparator);
+    return index < 0 ? path : path.substring(index + 1);
+  }
+
+  /// iOS 上用 Caches 目录：不进 iCloud 备份，空间紧张时系统也能回收。
+  static Future<Directory> cacheRoot() async {
+    var rootPath = _cacheRootPath;
+    if (rootPath == null) {
+      rootPath = cacheRootOverride ?? (await getApplicationCacheDirectory()).path;
+      _cacheRootPath = rootPath;
+    }
+    return Directory(_join(rootPath, 'webdav_cache'));
+  }
+
+  /// 缓存目录名：稳定（djb2）、可读、不含路径非法字符。
+  static String bookDirName(String bookPath) {
+    var name = WebDavHref.nameOf(bookPath)
+        .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1f]'), '_')
+        .trim();
+    if (name.isEmpty || name == '.' || name == '..') name = 'book';
+    if (name.length > 24) {
+      // 别把代理对（emoji 等）从中间切开，否则落盘会报非法文件名。
+      final unit = name.codeUnitAt(23);
+      final cut = unit >= 0xD800 && unit <= 0xDBFF ? 23 : 24;
+      name = name.substring(0, cut);
+    }
+    return '${WebDavApi.djb2Hex(bookPath)}_$name';
+  }
+
+  /// 下载/删除用的目标目录。给了 [scopeKey] 落在当前书库的 scope 子目录下
+  /// （先把旧版平铺目录迁进来再解析）；没给则按旧版平铺布局解析。
+  static Future<Directory> _bookDir(String bookPath, {String? scopeKey}) async {
+    final root = await cacheRoot();
+    if (scopeKey == null) return Directory(_join(root.path, bookDirName(bookPath)));
+    await _ensureScopeMigrated(scopeKey);
+    return Directory(_join(_join(root.path, scopeKey), bookDirName(bookPath)));
+  }
+
+  /// 目录名是不是书库隔离键：scopeKey 是 8 位十六进制、不含下划线；书目录名
+  /// 恒为 `<hash>_<名字>`（带下划线），凭这个区分新旧两种布局。
+  static bool _isScopeDirName(String name) => RegExp(r'^[0-9a-f]+$').hasMatch(name);
+
+  /// 各书库旧目录迁移的执行记录：一个 scope 只迁一次，并发调用共用同一次。
+  static final Map<String, Future<void>> _scopeMigrations = {};
+
+  /// 首次以某份配置访问缓存时，把旧版平铺在根下的书目录整体搬进这本书库的
+  /// 子目录（旧目录兼容迁移）。搬不动的留在原地并记日志，磁盘视角照常列出，
+  /// 下次启动再试。
+  static Future<void> _ensureScopeMigrated(String scopeKey) {
+    return _scopeMigrations.putIfAbsent(scopeKey, () => _migrateLegacyDirs(scopeKey));
+  }
+
+  static Future<void> _migrateLegacyDirs(String scopeKey) async {
+    try {
+      final root = await cacheRoot();
+      if (!await root.exists()) return;
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is! Directory) continue;
+        final name = _baseName(entity.path);
+        // 别的书库的 scope 目录和封面目录不动。
+        if (_isScopeDirName(name) || name == _coversDirName) continue;
+        try {
+          final target = Directory(_join(_join(root.path, scopeKey), name));
+          if (!await target.parent.exists()) await target.parent.create(recursive: true);
+          await entity.rename(target.path);
+          LogUtils.log('WEBDAV', 'migrated legacy cache dir "$name" into scope $scopeKey');
+        } catch (e) {
+          // 移动失败：留在原地（还能被磁盘视角列出来），下次再试。
+          LogUtils.loge('WEBDAV', 'migrate legacy cache dir "$name" failed: $e');
+        }
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'migrate legacy cache dirs failed: $e');
+    }
+  }
+
+  /// 这本书的缓存目录。
+  ///
+  /// 给了 [scopeKey] 只认当前书库名下的（另加旧版平铺目录兜底——迁移没搬动的
+  /// 单服务器时代存量数据）；别的书库的同名缓存绝不串过来用。
+  /// 没给 scope（磁盘视角的调用方/测试）：先看旧版平铺，再扫各 scope 子目录。
+  static Future<Directory?> existingBookDir(String bookPath, {String? scopeKey}) async {
+    try {
+      final root = await cacheRoot();
+      final name = bookDirName(bookPath);
+      if (scopeKey != null) {
+        await _ensureScopeMigrated(scopeKey);
+        final scoped = Directory(_join(_join(root.path, scopeKey), name));
+        if (await scoped.exists()) return scoped;
+        final legacy = Directory(_join(root.path, name));
+        if (await legacy.exists()) return legacy;
+        return null;
+      }
+      final legacy = Directory(_join(root.path, name));
+      if (await legacy.exists()) return legacy;
+      if (!await root.exists()) return null;
+      final scopes = <Directory>[];
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is Directory && _isScopeDirName(_baseName(entity.path))) scopes.add(entity);
+      }
+      scopes.sort((a, b) => a.path.compareTo(b.path));
+      for (final scope in scopes) {
+        final candidate = Directory(_join(scope.path, name));
+        if (await candidate.exists()) return candidate;
+      }
+      return null;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'existingBookDir failed: $e');
+      return null;
+    }
+  }
+
+  /// 相对路径里的一段能不能原样落盘。只有 NUL、`.`、`..` 和超长名字要处理。
+  static String _safeSegment(String segment) {
+    var name = segment.replaceAll('\x00', '_');
+    if (name == '.' || name == '..') name = '_$name';
+    if (utf8.encode(name).length > _maxSegmentBytes) {
+      final buffer = StringBuffer();
+      var bytes = 0;
+      for (final rune in name.runes) {
+        final width = utf8.encode(String.fromCharCode(rune)).length;
+        if (bytes + width > _maxSegmentBytes - 12) break;
+        buffer.writeCharCode(rune);
+        bytes += width;
+      }
+      // 接一段原名的哈希，截短后不会和别的长名字撞车。
+      name = '$buffer~${WebDavApi.djb2Hex(segment)}';
+    }
+    return name;
+  }
+
+  /// 本地缓存文件路径（书目录 + 相对路径，子文件夹原样保留）。
+  static String localFilePath(Directory bookDir, String relPath) {
+    final segments = relPath
+        .split('/')
+        .where((segment) => segment.isNotEmpty)
+        .map(_safeSegment)
+        .toList();
+    if (segments.isEmpty) return _join(bookDir.path, '_');
+    return _join(bookDir.path, segments.join(Platform.pathSeparator));
+  }
+
+  /// 目录里已经缓存完整的文件：相对书目录的路径 → 字节数。不含清单和残片。
+  static Future<Map<String, int>> cachedFilesIn(Directory dir) async {
+    return (await _scan(dir)).files;
+  }
+
+  static Future<int> cachedFileCountOf(String bookPath, {String? scopeKey}) async {
+    final dir = await existingBookDir(bookPath, scopeKey: scopeKey);
+    return dir == null ? 0 : (await _scan(dir)).files.length;
+  }
+
+  /// 这本书缓存了多少、整本多少个文件。没缓存过返回 null。
+  static Future<WebDavCacheSummary?> cacheSummaryOf(String bookPath, {String? scopeKey}) async {
+    try {
+      final dir = await existingBookDir(bookPath, scopeKey: scopeKey);
+      if (dir == null) return null;
+      final total = (await _readManifest(dir))?['total'];
+      final scan = await _scan(dir);
+      return WebDavCacheSummary(
+        cached: scan.files.length,
+        total: total is int ? total : null,
+        partialBytes: scan.partialBytes,
+      );
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'cacheSummaryOf failed: $e');
+      return null;
+    }
+  }
+
+  /// 只读清单的轻量版（不递归扫磁盘）。文件夹视图给每个子目录挂缓存状态时用：
+  /// 一页几百个目录，逐个全盘扫描会把 IO 打爆。
+  static Future<WebDavCacheSummary?> cachedManifestCountOf(String bookPath, {String? scopeKey}) async {
+    try {
+      final dir = await existingBookDir(bookPath, scopeKey: scopeKey);
+      if (dir == null) return null;
+      final manifest = await _readManifest(dir);
+      if (manifest == null) return null;
+      final files = _filesOf(manifest);
+      final total = manifest['total'];
+      return WebDavCacheSummary(cached: files.length, total: total is int ? total : null, partialBytes: 0);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'cachedManifestCountOf failed: $e');
+      return null;
+    }
+  }
+
+  static Future<_Scan> _scan(Directory dir) async {
+    final files = <String, int>{};
+    var partialBytes = 0;
+    final prefix = dir.path.length + 1;
+    Future<void> walk(Directory folder) async {
+      await for (final entity in folder.list(followLinks: false)) {
+        final relPath = entity.path.substring(prefix).replaceAll(Platform.pathSeparator, '/');
+        if (entity is Directory) {
+          await walk(entity);
+        } else if (entity is File) {
+          try {
+            final length = await entity.length();
+            if (relPath == _manifestName || relPath == _manifestTmpName) continue;
+            if (relPath.endsWith(_partSuffix)) {
+              partialBytes += length;
+            } else {
+              files[relPath] = length;
+            }
+          } catch (_) {}
+        }
+      }
+    }
+
+    try {
+      await walk(dir);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'scan cached files failed: $e');
+    }
+    return _Scan(files, partialBytes);
+  }
+
+  // ---------------------------------------------------------------- 清单
+
+  static Future<Map<String, dynamic>?> _readManifest(Directory dir) async {
+    final file = File(_join(dir.path, _manifestName));
+    try {
+      if (!await file.exists()) return null;
+      final decoded = jsonDecode(await file.readAsString());
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'read manifest failed: $e');
+      return null;
+    }
+  }
+
+  static Future<void> _writeManifest(
+    Directory dir,
+    String bookPath,
+    String bookName,
+    Map<String, Map<String, dynamic>> files,
+    int? total,
+  ) async {
+    try {
+      final target = File(_join(dir.path, _manifestName));
+      final tmp = File(_join(dir.path, _manifestTmpName));
+      // 先写临时文件再改名：写到一半被杀掉，留下的也还是上一份完整的清单。
+      await tmp.writeAsString(
+        jsonEncode({
+          'v': _manifestVersion,
+          'bookPath': bookPath,
+          'bookName': bookName,
+          // 整本多少个文件：下次启动时凭它判断缓存是不是完整的，完整就不用联网了。
+          'total': total,
+          'files': files,
+        }),
+        flush: true,
+      );
+      if (await target.exists()) await target.delete();
+      await tmp.rename(target.path);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'write manifest failed: $e');
+    }
+  }
+
+  static String _relPathOfHref(String bookPath, String href) {
+    final base = bookPath == '/' ? '' : bookPath;
+    if (href.length > base.length && href.startsWith('$base/')) {
+      return href.substring(base.length + 1);
+    }
+    return WebDavHref.nameOf(href);
+  }
+
+  /// 把清单和磁盘对一遍，得到「确实在本地、算数」的文件。
+  ///
+  /// 清单里有、磁盘上没有的（系统回收了缓存）不算数——不然离线时列表里有、一点
+  /// 播放却报错。磁盘上有、清单里没有的（清单丢了或写坏了）按实际文件补回来。
+  /// 旧版清单以文件名为键、另存了原始路径，这里换算成相对路径。
+  static Future<({Map<String, Map<String, dynamic>> files, int? total, bool upToDate})> _reconcile(
+    Directory dir,
+    String bookPath,
+  ) async {
+    final manifest = await _readManifest(dir);
+    final recorded = _filesOf(manifest);
+    final scan = await _scan(dir);
+    final legacy = manifest?['v'] != _manifestVersion;
+    final result = <String, Map<String, dynamic>>{};
+    recorded.forEach((key, value) {
+      if (key.isEmpty) return;
+      final info = value is Map ? value : const <String, dynamic>{};
+      var relPath = key;
+      if (legacy) {
+        final href = info['href'];
+        final converted = href is String && href.isNotEmpty ? _relPathOfHref(bookPath, href) : key;
+        relPath = scan.files.containsKey(converted) ? converted : key;
+      }
+      final size = scan.files[relPath];
+      if (size == null) return;
+      result[relPath] = {
+        'size': size,
+        'at': info['at'],
+        'listed': info['listed'] ?? info['listedSize'],
+      };
+    });
+    scan.files.forEach((relPath, size) {
+      result.putIfAbsent(relPath, () => <String, dynamic>{'size': size});
+    });
+    final total = manifest?['total'];
+    final totalValue = total is int ? total : null;
+    return (
+      files: result,
+      total: totalValue,
+      // 清单丢了、还是旧版的、或者和磁盘对不上：跑完这一轮要重新写一份。
+      upToDate: !legacy &&
+          manifest?['bookName'] is String &&
+          manifest?['files'] is Map &&
+          (manifest?['files'] as Map).length == result.length &&
+          totalValue != null,
+    );
+  }
+
+  static Map<String, dynamic> _filesOf(Map<String, dynamic>? manifest) {
+    final files = manifest?['files'];
+    return files is Map ? Map<String, dynamic>.from(files) : {};
+  }
+
+  /// 目录里登记的大小和服务器现在报的一样，就认为本地这份还是服务器上那份。
+  static bool _sameAsListed(Map<String, dynamic>? meta, int? listed) {
+    final recorded = meta?['listed'];
+    // 当初没记下服务器报的大小时不比：拿不到大小的服务器不该导致每次都重下。
+    if (recorded is! int || listed == null || listed <= 0) return true;
+    return recorded == listed;
+  }
+
+  /// 离线恢复：这本书已缓存文件的播放列表，顺序和在线时逐项一致。
+  static Future<List<WebDavEntry>> loadCachedEntries(String bookPath, {String? scopeKey}) async {
+    try {
+      final dir = await existingBookDir(bookPath, scopeKey: scopeKey);
+      if (dir == null) return const [];
+      final cached = (await _reconcile(dir, bookPath)).files;
+      return [
+        for (final relPath in orderRelPaths(cached.keys))
+          WebDavEntry.under(bookPath, relPath, size: cached[relPath]?['size']),
+      ];
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'loadCachedEntries failed: $e');
+      return const [];
+    }
+  }
+
+  // ---------------------------------------------------------------- 统计
+
+  /// 所有排队中和正在下载的任务。
+  static List<WebDavDownloadProgress> activeDownloads() {
+    final result = <WebDavDownloadProgress>[];
+    for (final job in _queue) {
+      final progress = _progress[job.key];
+      result.add(WebDavDownloadProgress(
+        bookPath: job.bookPath,
+        bookName: job.bookName,
+        done: progress?[0] ?? 0,
+        total: job.files.length,
+        waiting: _waitOf(job),
+      ));
+    }
+    final active = _active;
+    if (active != null) {
+      final progress = _progress[active.key];
+      result.add(WebDavDownloadProgress(
+        bookPath: active.bookPath,
+        bookName: active.bookName,
+        done: progress?[0] ?? 0,
+        total: active.files.length,
+      ));
+    }
+    return result;
+  }
+
+  static WebDavDownloadWait _waitOf(_DownloadJob job) {
+    if (WebDavNetwork.isOffline) return WebDavDownloadWait.network;
+    if (!job.manual && WebDavPrefs.wifiOnly && WebDavNetwork.isCellular) {
+      return WebDavDownloadWait.wifi;
+    }
+    return WebDavDownloadWait.turn;
+  }
+
+  /// 这本书有没有任务在排/在传。给了 [scopeKey] 只看这本书库的。
+  static bool isDownloading(String bookPath, {String? scopeKey}) {
+    bool matches(_DownloadJob job) =>
+        job.bookPath == bookPath && (scopeKey == null || job.scopeKey == scopeKey);
+    final active = _active;
+    return (active != null && matches(active)) || _queue.any(matches);
+  }
+
+  static bool _hasJobForDir(String dirName) {
+    return (_active != null && bookDirName(_active!.bookPath) == dirName) ||
+        _queue.any((job) => bookDirName(job.bookPath) == dirName);
+  }
+
+  static Future<List<WebDavCachedBook>> listCachedBooks() async {
+    final result = <WebDavCachedBook>[];
+    // 磁盘视角：各 scope 子目录里的书目录 + 还没迁移走的旧版平铺书目录，全列。
+    final dirs = <Directory>[];
+    try {
+      final root = await cacheRoot();
+      if (!await root.exists()) return result;
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is! Directory) continue;
+        if (_isScopeDirName(_baseName(entity.path))) {
+          await for (final child in entity.list(followLinks: false)) {
+            if (child is Directory) dirs.add(child);
+          }
+        } else {
+          dirs.add(entity);
+        }
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'listCachedBooks failed: $e');
+      return result;
+    }
+    for (final dir in dirs) {
+      // 一本坏了不影响其它的：错误记下来，接着看下一本。
+      try {
+        final dirName = _baseName(dir.path);
+        final scan = await _scan(dir);
+        if (scan.files.isEmpty && scan.partialBytes == 0) {
+          // 空目录（清单坏了、或者文件被系统回收了）：没东西可留，收掉。
+          if (_hasJobForDir(dirName)) continue;
+          await dir.delete();
+          continue;
+        }
+        final manifest = await _readManifest(dir);
+        final pathInManifest = manifest?['bookPath'];
+        final nameInManifest = manifest?['bookName'];
+        final total = manifest?['total'];
+        // 目录是否在某个书库的 scope 子目录下（旧版平铺的没有）。
+        final parentName = _baseName(dir.parent.path);
+        result.add(WebDavCachedBook(
+          bookPath: pathInManifest is String ? pathInManifest : '',
+          bookName: nameInManifest is String && nameInManifest.isNotEmpty
+              ? nameInManifest
+              : dirName.substring(dirName.indexOf('_') + 1),
+          dirPath: dir.path,
+          scopeKey: _isScopeDirName(parentName) ? parentName : null,
+          fileCount: scan.files.length,
+          totalBytes: scan.files.values.fold(0, (sum, size) => sum + size),
+          partialBytes: scan.partialBytes,
+          total: total is int ? total : null,
+        ));
+      } catch (e) {
+        LogUtils.loge('WEBDAV', 'listCachedBooks: ${dir.path}: $e');
+      }
+    }
+    result.sort((a, b) {
+      final byName = compareNames(a.bookName, b.bookName);
+      return byName != 0 ? byName : a.bookPath.compareTo(b.bookPath);
+    });
+    return result;
+  }
+
+  // ---------------------------------------------------------------- 封面
+
+  static Future<Directory> _coversRoot() async {
+    await cacheRoot(); // 确保应用缓存目录已经解析过
+    return Directory(_join(_cacheRootPath!, _coversDirName));
+  }
+
+  /// 已经存到本地的封面文件；没有返回 null。
+  static Future<File?> cachedCoverFile(String hrefPath) async {
+    try {
+      final file = File(_join((await _coversRoot()).path, '${WebDavApi.djb2Hex(hrefPath)}.img'));
+      return await file.exists() ? file : null;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'cachedCoverFile failed: $e');
+      return null;
+    }
+  }
+
+  /// 把封面图存到本地，下次打开书架不用再去服务器取。
+  static Future<File?> saveCoverBytes(String hrefPath, Uint8List bytes) async {
+    try {
+      final root = await _coversRoot();
+      if (!await root.exists()) await root.create(recursive: true);
+      final file = File(_join(root.path, '${WebDavApi.djb2Hex(hrefPath)}.img'));
+      await file.writeAsBytes(bytes, flush: true);
+      return file;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'saveCoverBytes failed: $e');
+      return null;
+    }
+  }
+
+  static Future<int> _directoryBytes(Directory dir) async {
+    var total = 0;
+    try {
+      if (!await dir.exists()) return 0;
+      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        try {
+          total += await entity.length();
+        } catch (_) {}
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'directoryBytes failed: $e');
+    }
+    return total;
+  }
+
+  static Future<int> totalCacheBytes() async {
+    try {
+      return await _directoryBytes(await cacheRoot()) + await _directoryBytes(await _coversRoot());
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'totalCacheBytes failed: $e');
+      return 0;
+    }
+  }
+
+  /// 音频文件缓存（各书目录，含音频和它们的清单）占多少字节。
+  static Future<int> audioCacheBytes() async {
+    var total = 0;
+    try {
+      final root = await cacheRoot();
+      if (!await root.exists()) return 0;
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is! Directory) continue;
+        if (entity.path.endsWith(_coversDirName)) continue;
+        total += await _directoryBytes(entity);
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'audioCacheBytes failed: $e');
+    }
+    return total;
+  }
+
+  /// 系统缓存（封面目录 + 根目录下的零散文件）= 总量 - 音频。
+  static Future<int> systemCacheBytes() async {
+    final total = await totalCacheBytes();
+    final audio = await audioCacheBytes();
+    return total > audio ? total - audio : 0;
+  }
+
+  /// 只清系统缓存（封面等），音频文件和书单一个都不动。
+  static Future<bool> deleteSystemCache() async {
+    var ok = true;
+    try {
+      ok = await _removeDir(await _coversRoot()) && ok;
+      final root = await cacheRoot();
+      if (await root.exists()) {
+        // 根目录下凡是带清单的目录都是书，不动；其余的（残留目录/散文件）清掉。
+        await for (final entity in root.list(followLinks: false)) {
+          if (entity is Directory) {
+            if (entity.path.endsWith(_coversDirName)) continue;
+            // scope 目录是新布局的书库层：里面的书目录另有判断，不整个当残留删。
+            if (_isScopeDirName(_baseName(entity.path))) continue;
+            if (await File(_join(entity.path, _manifestName)).exists()) continue;
+            // 清单没了/写坏了，但目录里浅层看得到音频：多半是被删过清单的缓存，
+            // 留着（清系统缓存不能误删音频）；真没音频的才算残留。
+            if (await _containsAudioShallow(entity)) continue;
+            ok = await _removeDir(entity) && ok;
+          } else if (entity is File) {
+            try {
+              await entity.delete();
+            } catch (_) {
+              ok = false;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'deleteSystemCache failed: $e');
+      ok = false;
+    }
+    return ok;
+  }
+
+  /// 目录根 + 一级子目录里有没有音频文件（只看扩展名，不深递归）。
+  /// manifest 被删掉/写坏的书目录靠这个在「清系统缓存」时幸存。
+  static Future<bool> _containsAudioShallow(Directory dir) async {
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (audioExtensions.contains(extensionOf(_baseName(entity.path)))) return true;
+        if (entity is! Directory) continue;
+        await for (final child in entity.list(followLinks: false)) {
+          if (audioExtensions.contains(extensionOf(_baseName(child.path)))) return true;
+        }
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'scan audio in ${dir.path} failed: $e');
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------- 下载
+
+  /// 把整本书加进下载队列。
+  ///
+  /// [manual] 为 true 是用户在界面上点的，不受「自动缓存」和「仅 Wi-Fi」限制；
+  /// [priority] 为 true 时插到队首（正在播放的书用）。
+  /// [priorityStartIndex] 之后的文件先下，听完当前这集时下一集大概率已经就绪。
+  static void downloadBook({
+    required WebDavConfig config,
+    required String bookPath,
+    required String bookName,
+    required List<WebDavEntry> files,
+    bool manual = false,
+    int priorityStartIndex = 0,
+    bool priority = false,
+  }) {
+    if (files.isEmpty) return;
+    if (!manual && !WebDavPrefs.autoCache) return;
+    _ensureListening();
+
+    // 书库身份（服务器/根路径/账号）跟着任务走：同路径的书在两台服务器上
+    // 是两个任务、两份缓存，互不合并、互不覆盖。
+    final scopeKey = WebDavApi(config).scopeKey;
+    final jobKey = '$scopeKey|$bookPath';
+    final queuedIndex = _queue.indexWhere((job) => job.key == jobKey);
+    if (queuedIndex >= 0) {
+      // 还在排队：合并成一份更全的清单，别再排一个重复的。
+      final queued = _queue[queuedIndex];
+      _mergeInto(queued, files);
+      queued.manual = queued.manual || manual;
+      queued.config = config;
+      if (bookName.isNotEmpty) queued.bookName = bookName;
+      if (priority && queuedIndex > 0) _queue.insert(0, _queue.removeAt(queuedIndex));
+      return;
+    }
+    final active = _active;
+    if (active != null && active.key == jobKey) {
+      // 正在传：取消之后马上又重新加进来的，要等旧的停下来才会轮到它；
+      // 没取消过的就不重复排了。
+      if (!active.isCancelled) return;
+    }
+
+    final job = _DownloadJob(
+      config: config,
+      scopeKey: scopeKey,
+      bookPath: bookPath,
+      bookName: bookName,
+      files: files,
+      manual: manual,
+      priorityStartIndex: priorityStartIndex,
+    );
+    if (priority) {
+      _queue.insert(0, job);
+    } else {
+      _queue.add(job);
+    }
+    _progress[jobKey] = [_progress[jobKey]?[0] ?? 0, files.length];
+    unawaited(_primeProgress(job));
+    unawaited(_pump());
+  }
+
+  static void _mergeInto(_DownloadJob job, List<WebDavEntry> files) {
+    final known = {for (final entry in job.files) entry.hrefPath};
+    job.files = List<WebDavEntry>.unmodifiable([
+      ...files,
+      for (final entry in job.files)
+        if (!known.contains(entry.hrefPath)) entry,
+    ]);
+    _progress[job.key] = [_progress[job.key]?[0] ?? 0, job.files.length];
+    unawaited(_primeProgress(job));
+  }
+
+  /// 排队中的任务先把「已经缓存了几个」数出来，进度条一上来就是对的。
+  static Future<void> _primeProgress(_DownloadJob job) async {
+    try {
+      final dir = await existingBookDir(job.bookPath, scopeKey: job.scopeKey);
+      if (dir == null) return;
+      final cached = await _scan(dir);
+      var done = 0;
+      for (final entry in job.files) {
+        if (cached.files.containsKey(entry.relPathUnder(job.bookPath))) done++;
+      }
+      final current = job.files;
+      if (identical(_active, job) || _queue.contains(job)) {
+        _progress[job.key] = [done, current.length];
+        _fire(WebDavCacheEvent(bookPath: job.bookPath, done: done, total: current.length, finished: false));
+      }
+    } catch (_) {}
+  }
+
+  /// 取消下载：排队中的直接移除，正在传的在下一段数据到达前停下（残片留着续传）。
+  /// 给了 [scopeKey] 只取消这本书库的；没给则同路径的任务（任何书库）都取消。
+  static void cancelDownload(String bookPath, {String? scopeKey}) {
+    _dropQueued(bookPath, scopeKey: scopeKey);
+    final active = _active;
+    final activeMatches = active != null &&
+        active.bookPath == bookPath &&
+        (scopeKey == null || active.scopeKey == scopeKey);
+    if (activeMatches) {
+      active.abort(_AbortReason.cancelled);
+    } else if (!_queue.any((job) =>
+        job.bookPath == bookPath && (scopeKey == null || job.scopeKey == scopeKey))) {
+      _removeProgressFor(bookPath, scopeKey: scopeKey);
+    }
+  }
+
+  static void cancelAllDownloads() {
+    for (final job in List<_DownloadJob>.of(_queue)) {
+      _dropQueued(job.bookPath, scopeKey: job.scopeKey);
+    }
+    _active?.abort(_AbortReason.cancelled);
+    if (_active == null) _progress.clear();
+  }
+
+  static void _dropQueued(String bookPath, {String? scopeKey}) {
+    final doomed = _queue
+        .where((job) => job.bookPath == bookPath && (scopeKey == null || job.scopeKey == scopeKey))
+        .toList();
+    for (final job in doomed) {
+      _queue.remove(job);
+      if (!_queue.any((other) => other.key == job.key)) _progress.remove(job.key);
+      _fire(WebDavCacheEvent(bookPath: bookPath, done: 0, total: job.files.length, finished: true));
+    }
+  }
+
+  /// 清掉这本书的进度记录。_progress 按 `scope|bookPath` 复合键记：给了 scope
+  /// 只清那一个；没给把所有书库下同路径的都清掉。
+  static void _removeProgressFor(String bookPath, {String? scopeKey}) {
+    if (scopeKey != null) {
+      _progress.remove('$scopeKey|$bookPath');
+      return;
+    }
+    _progress.removeWhere((key, _) => key.endsWith('|$bookPath'));
+  }
+
+  /// 网络变了、开关改了之后叫一声，让等着的任务再看一眼能不能接着传。
+  static void kick() => unawaited(_pump());
+
+  static void _ensureListening() {
+    if (_listeningNetwork) return;
+    _listeningNetwork = true;
+    WebDavNetwork.status.addListener(_onNetworkChanged);
+  }
+
+  static void _onNetworkChanged() {
+    if (!WebDavNetwork.isOffline) {
+      // 网络回来了是个明确的信号：等着的任务不用再等退避时间，马上可以试。
+      for (final job in _queue) {
+        job.notBefore = null;
+      }
+    }
+    unawaited(_pump());
+  }
+
+  /// 现在这个任务允许传吗。离线时一律等；自动缓存另受「仅 Wi-Fi」约束。
+  static bool _isRunnable(_DownloadJob job) {
+    if (WebDavNetwork.isOffline) return false;
+    return job.manual || (WebDavPrefs.autoCache && WebDavNetwork.allowsAutoDownload());
+  }
+
+  static _DownloadJob? _takeRunnable() {
+    final now = DateTime.now();
+    for (var i = 0; i < _queue.length; i++) {
+      final job = _queue[i];
+      if (!job.manual && !WebDavPrefs.autoCache) {
+        // 用户把自动缓存关了：排着队的自动任务不再传。
+        _queue.removeAt(i);
+        _finish(job);
+        i--;
+        continue;
+      }
+      final notBefore = job.notBefore;
+      if (notBefore != null && notBefore.isAfter(now)) continue;
+      if (!_isRunnable(job)) continue;
+      return _queue.removeAt(i);
+    }
+    return null;
+  }
+
+  static Future<void> _pump() async {
+    if (_pumping) return;
+    _pumping = true;
+    _wakeTimer?.cancel();
+    _wakeTimer = null;
+    try {
+      while (true) {
+        final job = _takeRunnable();
+        if (job == null) break;
+        _active = job;
+        // 重试的任务对象会被复用：先换一个新的「已停」信号，删除流程等的才是这一轮。
+        job.beginRun();
+        final _RunOutcome outcome;
+        try {
+          outcome = await _run(job);
+        } finally {
+          _active = null;
+          if (!job.settled.isCompleted) job.settled.complete();
+        }
+        if (outcome == _RunOutcome.interrupted && _scheduleRetry(job)) {
+          // 放回队首：等网络回来、或者退避时间到了，从残片接着传。
+          _queue.insert(0, job);
+          continue;
+        }
+        _finish(job);
+      }
+    } finally {
+      _pumping = false;
+      _scheduleWake();
+    }
+  }
+
+  static bool _scheduleRetry(_DownloadJob job) {
+    job.interruptions++;
+    if (job.interruptions > retryDelays.length) return false;
+    job.abortReason = null;
+    job.notBefore = DateTime.now().add(retryDelays[job.interruptions - 1]);
+    return true;
+  }
+
+  /// 队伍里还有等着（等网络、等退避）的任务时，定个闹钟到时候再看一眼。
+  static void _scheduleWake() {
+    _wakeTimer?.cancel();
+    _wakeTimer = null;
+    if (_queue.isEmpty) return;
+    var delay = _pollInterval;
+    final now = DateTime.now();
+    for (final job in _queue) {
+      final notBefore = job.notBefore;
+      if (notBefore == null) continue;
+      final remaining = notBefore.difference(now);
+      if (remaining < delay) delay = remaining;
+    }
+    if (delay.isNegative) delay = Duration.zero;
+    _wakeTimer = Timer(delay, () {
+      _wakeTimer = null;
+      unawaited(_pump());
+    });
+  }
+
+  static void _finish(_DownloadJob job) {
+    // 先读再删：进度要随结束事件一起发出去。
+    final done = _progress[job.key]?[0] ?? 0;
+    // 同一本书还有别的任务在排队时，进度条留给那一个用。
+    if (!_queue.any((other) => other.key == job.key)) _progress.remove(job.key);
+    _fire(WebDavCacheEvent(
+      bookPath: job.bookPath,
+      done: done,
+      total: job.files.length,
+      finished: true,
+      failed: job.failedFiles,
+    ));
+  }
+
+  static void _fire(WebDavCacheEvent event) {
+    try {
+      _eventBus?.fire(event);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'fire cache event failed: $e');
+    }
+  }
+
+  static Future<_RunOutcome> _run(_DownloadJob job) async {
+    final bookPath = job.bookPath;
+    final files = job.files;
+    void watchNetwork() {
+      if (!_isRunnable(job)) job.abort(_AbortReason.interrupted);
+    }
+
+    WebDavNetwork.status.addListener(watchNetwork);
+    try {
+      final root = await cacheRoot();
+      if (!await root.exists()) await root.create(recursive: true);
+      final dir = await _bookDir(bookPath, scopeKey: job.scopeKey);
+      if (!await dir.exists()) await dir.create(recursive: true);
+
+      final reconciled = await _reconcile(dir, bookPath);
+      final recorded = reconciled.files;
+      // 只多不少：文件夹视图缓存的可能是这本书的一部分，别把总数改小了。
+      var total = reconciled.total ?? 0;
+      if (files.length > total) total = files.length;
+      // 清单需要重写（丢了、旧版的、对不上）而这一轮一个文件都没下：结束时补写一次。
+      var manifestWritten = reconciled.upToDate && total == reconciled.total;
+      final start = _clampIndex(job.priorityStartIndex, files.length);
+      // 从当前进度往后先下，再回头补前面的。
+      final order = <int>[
+        for (var i = start; i < files.length; i++) i,
+        for (var i = 0; i < start; i++) i,
+      ];
+      final api = WebDavApi(job.config);
+      var done = 0;
+      for (final entry in files) {
+        if (recorded.containsKey(entry.relPathUnder(bookPath))) done++;
+      }
+      _progress[job.key] = [done, files.length];
+      _fire(WebDavCacheEvent(bookPath: bookPath, done: done, total: files.length, finished: false));
+
+      var consecutiveFailures = 0;
+      for (final index in order) {
+        if (job.abortReason != null) break;
+        if (!await dir.exists()) break; // 缓存被清掉了
+        final entry = files[index];
+        final relPath = entry.relPathUnder(bookPath);
+        final target = File(localFilePath(dir, relPath));
+        if (recorded.containsKey(relPath) &&
+            _sameAsListed(recorded[relPath], entry.contentLength) &&
+            await target.exists()) {
+          continue;
+        }
+        final result = await _downloadFile(api, job, entry, target);
+        // 中断、取消都要把结果带回去：任务层据此决定是排队等网络、隔一会儿重试，还是就此结束。
+        if (result == _FileResult.cancelled) return _RunOutcome.cancelled;
+        if (result == _FileResult.interrupted) return _RunOutcome.interrupted;
+        if (result == _FileResult.failed) {
+          job.failedFiles++;
+          consecutiveFailures++;
+          // 连着两个都下不下来，多半是服务器或登录状态出了问题，剩下的先不试了。
+          if (consecutiveFailures >= 2) break;
+        } else {
+          consecutiveFailures = 0;
+          recorded[relPath] = {
+            'size': await target.length(),
+            'at': DateTime.now().toIso8601String(),
+            'listed': entry.contentLength,
+          };
+          done++;
+          manifestWritten = true;
+          if (await dir.exists()) await _writeManifest(dir, bookPath, job.bookName, recorded, total);
+        }
+        _progress[job.key] = [done, files.length];
+        _fire(WebDavCacheEvent(
+          bookPath: bookPath,
+          done: done,
+          total: files.length,
+          finished: false,
+          failed: job.failedFiles,
+        ));
+      }
+      if (!manifestWritten && job.abortReason == null && recorded.isNotEmpty) {
+        manifestWritten = true;
+        if (await dir.exists()) await _writeManifest(dir, bookPath, job.bookName, recorded, total);
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'download failed for $bookPath: $e');
+      // 目录建不出来、清单损坏这类异常不能当成「完整下完，0 失败」报给界面。
+      job.failedFiles++;
+    } finally {
+      WebDavNetwork.status.removeListener(watchNetwork);
+    }
+    final reason = job.abortReason;
+    if (reason == null) return _RunOutcome.done;
+    return reason == _AbortReason.cancelled ? _RunOutcome.cancelled : _RunOutcome.interrupted;
+  }
+
+  /// `Content-Range: bytes 100-999/1234` → (100, 999, 1234)；解析不了的返回 null。
+  static (int, int, int?)? _parseContentRange(String value) {
+    final match = RegExp(r'^bytes\s+(\d+)-(\d+)/(\d+|\*)$').firstMatch(value.trim());
+    if (match == null) return null;
+    final total = match.group(3)!;
+    return (int.parse(match.group(1)!), int.parse(match.group(2)!), total == '*' ? null : int.parse(total));
+  }
+
+  static int _clampIndex(int index, int length) {
+    return index < 0 || index >= length ? 0 : index;
+  }
+
+  static _FileResult _resultOf(_AbortReason? reason, _FileResult orElse) {
+    if (reason == _AbortReason.cancelled) return _FileResult.cancelled;
+    if (reason == _AbortReason.interrupted) return _FileResult.interrupted;
+    return orElse;
+  }
+
+  static bool _isNetworkError(Object error) {
+    if (error is SocketException || error is TimeoutException || error is HandshakeException) {
+      return true;
+    }
+    if (error is http.ClientException) return true;
+    return error is IOException && error is! FileSystemException;
+  }
+
+  static Future<void> _truncate(File part, int length) async {
+    // 必须用 append 打开：writeOnly 一打开就把已有内容清空，再 truncate 到更长的
+    // 位置就成了一段全零（续传出来的音频前面全是静音）。
+    final handle = await part.open(mode: FileMode.append);
+    try {
+      await handle.truncate(length);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  static Future<void> _promote(File part, File target) async {
+    if (await target.exists()) await target.delete();
+    await part.rename(target.path);
+  }
+
+  /// 下载单个文件到 `target.part`，完成后改名为 `target`。
+  ///
+  /// 取消、断网、超时都保留残片，下次从这里接着传。4xx 是这个文件真拿不到，
+  /// 跳过它接着传下一个。
+  static Future<_FileResult> _downloadFile(
+    WebDavApi api,
+    _DownloadJob job,
+    WebDavEntry entry,
+    File target, {
+    bool retriedAfterReset = false,
+  }) async {
+    final part = File('${target.path}$_partSuffix');
+    final expected = entry.contentLength;
+    StreamSubscription<List<int>>? subscription;
+    final streamEnded = Completer<void>();
+    void onAbort() {
+      // 取消订阅：这一路连接到此为止。
+      unawaited(subscription?.cancel());
+      if (!streamEnded.isCompleted) streamEnded.complete();
+    }
+
+    job._abortListeners.add(onAbort);
+    try {
+      var offset = 0;
+      if (await part.exists()) {
+        final length = await part.length();
+        final aligned = length - length % _resumeBlock;
+        if (aligned != length) await _truncate(part, aligned);
+        offset = aligned;
+        // 残片不比目标文件小，说明服务器上的文件换过了，重来。
+        if (expected != null && expected > 0 && offset >= expected) {
+          await part.delete();
+          offset = 0;
+        }
+      }
+      // 上次传完但还没来得及改名的情况。
+      if (expected != null && expected > 0 && offset == expected) {
+        await _promote(part, target);
+        return _FileResult.ok;
+      }
+      await target.parent.create(recursive: true);
+      // 查残片、建目录都是异步的，这期间任务可能已经被取消：没必要再发请求。
+      if (streamEnded.isCompleted) return _resultOf(job.abortReason, _FileResult.interrupted);
+
+      final http.StreamedResponse response;
+      try {
+        response = await api.getWithRedirects(
+          entry.hrefPath,
+          range: offset > 0 ? 'bytes=$offset-' : null,
+        );
+      } catch (e) {
+        LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} failed: $e');
+        return _resultOf(job.abortReason, _FileResult.interrupted);
+      }
+      if (response.statusCode != 200 && response.statusCode != 206) {
+        LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} status=${response.statusCode}');
+        WebDavApi.closeBody(response);
+        // 416 = 残片和服务器文件对不上（收完了没转正、或服务器上文件变短了）：
+        // 扔掉残片从头再来一次，不是这个文件真拿不到。
+        if (response.statusCode == 416 && !retriedAfterReset) {
+          if (await part.exists()) await part.delete();
+          LogUtils.log('WEBDAV', 'range 416, restart ${entry.name} from scratch');
+          return await _downloadFile(api, job, entry, target, retriedAfterReset: true);
+        }
+        // 5xx 是服务器暂时不行，等一会儿再试；其余 4xx 是这个文件真拿不到。
+        return response.statusCode >= 500 ? _FileResult.interrupted : _FileResult.failed;
+      }
+      // 服务器不理 Range、回了整文件：从头写。
+      if (response.statusCode == 200) offset = 0;
+      // 206 声明的文件总长：转正前用它核对「确实下到了文件末尾」。
+      int? rangeTotal;
+      if (response.statusCode == 206) {
+        // 206 必须核对 Content-Range：Range 处理坏了的服务器会回对不上的数据，
+        // 盲拼到残片上就是一个长度正确、内容损坏的文件。
+        final rangeHeader = response.headers['content-range'];
+        final range = rangeHeader == null ? null : _parseContentRange(rangeHeader);
+        final trusted = range != null &&
+            range.$1 == offset &&
+            (expected == null || expected <= 0 || range.$3 == expected);
+        if (!trusted) {
+          LogUtils.logw('WEBDAV', 'GET ${entry.hrefPath} bad content-range "$rangeHeader", restart from scratch');
+          WebDavApi.closeBody(response);
+          if (!retriedAfterReset) {
+            if (await part.exists()) await part.delete();
+            return await _downloadFile(api, job, entry, target, retriedAfterReset: true);
+          }
+          return _FileResult.failed;
+        }
+        rangeTotal = range.$3;
+      }
+      // 等响应头的这段时间里任务被取消了：此刻「流已结束」的标记早已置位，而订阅还没
+      // 建起来（取消时没东西可停）。再往下监听的话，收尾会立刻关掉句柄，数据却还在
+      // 倾泻，往已关闭的句柄里写就抛 StreamSink is closed。直接关掉响应，按取消处理。
+      if (streamEnded.isCompleted) {
+        WebDavApi.closeBody(response);
+        return _resultOf(job.abortReason, _FileResult.interrupted);
+      }
+
+      final declared = response.contentLength;
+      var received = offset;
+      var streamFailed = false;
+      final sink = part.openWrite(mode: offset > 0 ? FileMode.writeOnlyAppend : FileMode.writeOnly);
+      try {
+        subscription = response.stream.timeout(_stallTimeout).listen(
+          (chunk) {
+            // 别在这里调 sink.flush()：它会把 sink 绑住直到前面的数据写完，
+            // 这期间再 add 会抛异常，整个下载就废了。数据来一块写一块，不用额外落盘。
+            try {
+              sink.add(chunk);
+            } catch (_) {
+              // 兜底：句柄已经关了就停掉这一路，按中断处理，不让异常漏到外面。
+              streamFailed = true;
+              unawaited(subscription?.cancel());
+              if (!streamEnded.isCompleted) streamEnded.complete();
+              return;
+            }
+            received += chunk.length;
+          },
+          onError: (Object e) {
+            streamFailed = true;
+            if (!streamEnded.isCompleted) streamEnded.complete();
+          },
+          onDone: () {
+            if (!streamEnded.isCompleted) streamEnded.complete();
+          },
+          cancelOnError: true,
+        );
+        await streamEnded.future;
+      } finally {
+        // 先停订阅、再关句柄。顺序反过来的话，关句柄期间还会有一两块数据到达。
+        await subscription?.cancel();
+        try {
+          await sink.close();
+        } catch (e) {
+          LogUtils.loge('WEBDAV', 'close ${entry.name} failed: $e');
+        }
+      }
+
+      final reason = job.abortReason;
+      if (reason != null) {
+        // 取消/中断前其实已经收完整（CI 慢机器上取消和转正的竞态）：转正它，
+        // 下次直接算已缓存，不用重传。
+        if (expected != null && expected > 0 && received == expected) {
+          await _promote(part, target);
+        }
+        return _resultOf(reason, _FileResult.interrupted);
+      }
+      if (streamFailed) return _FileResult.interrupted;
+      // 正文比声明的短：连接中途断了，留着残片下次续传。
+      final truncated = declared != null && declared >= 0 && received != offset + declared;
+      if (truncated) {
+        LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} truncated: got $received, expected ${offset + declared}');
+        return _FileResult.interrupted;
+      }
+
+      final size = await part.length();
+      if (size == 0) {
+        await part.delete();
+        return _FileResult.failed;
+      }
+      // 206 允许服务器只回请求范围的子集：没下到 Content-Range 声明的文件末尾
+      // 就不算传完，绝不能转正，留着残片下次从断点接着续传。
+      if (rangeTotal != null && rangeTotal > 0 && size != rangeTotal) {
+        LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} incomplete: got $size, range total $rangeTotal');
+        return _FileResult.interrupted;
+      }
+      if (expected != null && expected > 0 && size != expected) {
+        if (declared == null) {
+          // 正文没报长度、又和列目录时登记的大小对不上：没法确认传完没有。
+          LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} size mismatch: got $size, expected $expected');
+          if (size > expected) await part.delete();
+          return _FileResult.failed;
+        }
+        // 正文按它自己声明的长度收全了，只是和列目录时登记的不一样：以正文为准。
+        LogUtils.logw('WEBDAV', 'GET ${entry.hrefPath} size $size differs from listed $expected');
+      }
+      await _promote(part, target);
+      return _FileResult.ok;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'download ${entry.name} failed: $e');
+      return _resultOf(job.abortReason, _isNetworkError(e) ? _FileResult.interrupted : _FileResult.failed);
+    } finally {
+      job._abortListeners.remove(onAbort);
+    }
+  }
+
+  // ---------------------------------------------------------------- 删除
+
+  static Future<bool> _removeDir(Directory dir) async {
+    try {
+      if (!await dir.exists()) return true;
+      await dir.delete(recursive: true);
+      return true;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'delete ${dir.path} failed: $e');
+    }
+    // 没删干净（个别文件正被占着）：稍等一下再试一次。
+    try {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      if (!await dir.exists()) return true;
+      await dir.delete(recursive: true);
+      return true;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'delete ${dir.path} retry failed: $e');
+      return false;
+    }
+  }
+
+  /// 等正在传这本书的那个任务真正停下（确认没有谁还在往目录里写）。
+  static Future<void> _awaitActive(String bookPath, {String? dirName}) async {
+    final active = _active;
+    if (active == null) return;
+    final matches = active.bookPath == bookPath || (dirName != null && bookDirName(active.bookPath) == dirName);
+    if (!matches) return;
+    active.abort(_AbortReason.cancelled);
+    await active.settled.future.timeout(_abortWait, onTimeout: () {});
+  }
+
+  /// 删掉一本书的缓存，连同它的下载任务。返回是否真的删干净了。
+  ///
+  /// 给了 [scopeKey] 只删这本书库名下的（外加没迁走的旧版平铺目录）；
+  /// 没给（磁盘视角的调用方/测试）把这本书在各处的目录都清掉。
+  static Future<bool> deleteBook(String bookPath, {String? scopeKey}) async {
+    _dropQueued(bookPath, scopeKey: scopeKey);
+    await _awaitActive(bookPath);
+    _removeProgressFor(bookPath, scopeKey: scopeKey);
+    if (scopeKey != null) {
+      var ok = await _removeDir(await _bookDir(bookPath, scopeKey: scopeKey));
+      try {
+        // 迁移没搬走的旧版平铺目录一并清掉。
+        final root = await cacheRoot();
+        final legacy = Directory(_join(root.path, bookDirName(bookPath)));
+        if (await legacy.exists()) ok = await _removeDir(legacy) && ok;
+      } catch (e) {
+        LogUtils.loge('WEBDAV', 'deleteBook legacy dir failed: $e');
+        ok = false;
+      }
+      return ok;
+    }
+    var ok = true;
+    try {
+      final root = await cacheRoot();
+      if (await root.exists()) {
+        final name = bookDirName(bookPath);
+        await for (final entity in root.list(followLinks: false)) {
+          if (entity is! Directory) continue;
+          // 旧版平铺目录本身，或各 scope 子目录下的同名书目录。
+          if (_baseName(entity.path) == name) {
+            ok = await _removeDir(entity) && ok;
+            continue;
+          }
+          final candidate = Directory(_join(entity.path, name));
+          if (await candidate.exists()) ok = await _removeDir(candidate) && ok;
+        }
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'deleteBook failed: $e');
+      ok = false;
+    }
+    return ok;
+  }
+
+  /// 按目录删除（清单损坏、拿不到 bookPath 时用）。管理页的磁盘视角也走这里：
+  /// 只删用户点的那一份，同路径在别的书库的缓存和任务都不动。
+  static Future<bool> deleteCachedBook(WebDavCachedBook book) async {
+    final dirName = _baseName(book.dirPath);
+    // 目录在 scope 子目录下时，任务按「同书库 + 同目录名」精确匹配。
+    final scopeName = _baseName(Directory(book.dirPath).parent.path);
+    final inScope = _isScopeDirName(scopeName);
+    for (final job in _queue
+        .where((job) =>
+            bookDirName(job.bookPath) == dirName &&
+            (!inScope || job.scopeKey == scopeName))
+        .toList()) {
+      _dropQueued(job.bookPath, scopeKey: job.scopeKey);
+    }
+    await _awaitActive('', dirName: dirName);
+    return _removeDir(Directory(book.dirPath));
+  }
+
+  /// 清空全部缓存（含封面）。返回是否真的删干净了。
+  static Future<bool> deleteAll() async {
+    cancelAllDownloads();
+    final active = _active;
+    if (active != null) {
+      await active.settled.future.timeout(_abortWait, onTimeout: () {});
+    }
+    var ok = true;
+    try {
+      ok = await _removeDir(await cacheRoot()) && ok;
+      ok = await _removeDir(await _coversRoot()) && ok;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'deleteAll failed: $e');
+      ok = false;
+    }
+    return ok;
+  }
+
+  /// 删掉已经整本听完的书的缓存。
+  ///
+  /// 特意不在「听完」那一刻删：那时播放器还占着这些文件，删了的话在播放页点重播
+  /// 就会报错。改成下次换书或下次启动时再清，[exceptBookPath] 是当前这本。
+  static Future<void> cleanupFinishedIfEnabled({String? exceptBookPath}) async {
+    if (!WebDavPrefs.autoDeleteFinished) return;
+    try {
+      final books = await listCachedBooks();
+      for (final book in books) {
+        final path = book.bookPath;
+        if (path.isEmpty || path == exceptBookPath || path == _active?.bookPath) continue;
+        if (isDownloading(path)) continue;
+        if (WebDavStore.loadProgress(path)?.isFinished == true) {
+          await deleteBook(path);
+        }
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'cleanupFinished failed: $e');
+    }
+  }
+
+  /// 测试用：停掉所有任务、清空队列。根目录缓存一并清掉，下次重新取。
+  @visibleForTesting
+  static Future<void> resetForTesting() async {
+    cancelAllDownloads();
+    final active = _active;
+    if (active != null) {
+      await active.settled.future.timeout(_abortWait, onTimeout: () {});
+    }
+    _wakeTimer?.cancel();
+    _wakeTimer = null;
+    _queue.clear();
+    _progress.clear();
+    _scopeMigrations.clear();
+    _cacheRootPath = null;
+    _eventBus = null;
+    retryDelays = _retryDelays;
+  }
+}
+
+/// 一次目录扫描的结果。
+class _Scan {
+  const _Scan(this.files, this.partialBytes);
+
+  /// 相对路径 → 字节数，只含缓存完整的文件。
+  final Map<String, int> files;
+
+  /// 残片（`.part`）一共占多少字节。
+  final int partialBytes;
+}

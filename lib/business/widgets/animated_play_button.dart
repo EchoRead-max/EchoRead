@@ -1,0 +1,207 @@
+import 'dart:async';
+
+import 'package:echoread/business/events/play_button_state.dart';
+import 'package:echoread/main.dart';
+import 'package:audio_service/audio_service.dart';
+import 'package:flutter/material.dart';
+
+// 旧 import 路径兼容：PlayButtonState 已上移到 events 层，此处 re-export。
+export 'package:echoread/business/events/play_button_state.dart';
+
+class AnimatedPlayButton extends StatefulWidget {
+  final double size;
+  final Color? color;
+  final PlayButtonState state;
+  final VoidCallback? onTap;
+  final bool usePause;
+
+  const AnimatedPlayButton({super.key, this.size = 64, this.color, required this.state, this.onTap, this.usePause = true});
+
+  @override
+  State<AnimatedPlayButton> createState() => _AnimatedPlayButtonState();
+}
+
+class _AnimatedPlayButtonState extends State<AnimatedPlayButton> with TickerProviderStateMixin {
+  late AnimationController _coverRotationController;
+  late AnimationController _iconRotationController;
+  double _scale = 1.0;
+  StreamSubscription? _indexStreamSubscription;
+
+  Widget? coverArt;
+
+  @override
+  void initState() {
+    super.initState();
+    _coverRotationController = AnimationController(vsync: this, duration: Duration(seconds: 10), lowerBound: 0, upperBound: 1);
+    _iconRotationController = AnimationController(vsync: this, duration: Duration(seconds: 5), lowerBound: 0, upperBound: 1);
+
+    _updateCoverRotationState();
+
+    _indexStreamSubscription = player.currentIndexStream.listen((index) {
+      if (index != null && index < player.sequence.length) {
+        final audioSource = player.sequence[index];
+        var mediaItem = audioSource.tag as MediaItem;
+        if (mediaItem.artUri != null) {
+          if (mounted) {
+            setState(() {
+              // WebDAV 上的封面要带认证头才取得到。
+              coverArt = Image.network(mediaItem.artUri!.toString(), headers: mediaItem.artHeaders);
+            });
+          }
+        } else {
+          if (mounted) {
+            setState(() {
+              coverArt = null;
+            });
+          }
+        }
+      } else {
+        if (mounted) {
+          setState(() {
+            coverArt = null;
+          });
+        }
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant AnimatedPlayButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _updateCoverRotationState();
+  }
+
+  void _updateCoverRotationState() {
+    if (widget.state == PlayButtonState.playing && coverArt != null) {
+      _coverRotationController.repeat();
+      _iconRotationController.stop();
+      _iconRotationController.reset();
+    } else if (widget.state == PlayButtonState.loading || widget.state == PlayButtonState.buffing) {
+      _coverRotationController.stop();
+      _iconRotationController.repeat();
+    } else {
+      _coverRotationController.stop();
+      _iconRotationController.stop();
+      _iconRotationController.reset();
+    }
+  }
+
+  @override
+  void dispose() {
+    _indexStreamSubscription?.cancel();
+    _coverRotationController.dispose();
+    _iconRotationController.dispose();
+    super.dispose();
+  }
+
+  Widget _buildIcon() {
+    IconData? iconData = Icons.pause;
+    switch (widget.state) {
+      case PlayButtonState.playing:
+        iconData = widget.usePause?Icons.pause:null;
+        break;
+      case PlayButtonState.paused:
+        iconData = Icons.play_arrow;
+        break;
+      case PlayButtonState.loading:
+        iconData = Icons.sync_sharp;
+        break;
+      case PlayButtonState.buffing:
+        iconData = Icons.sync_sharp;
+        break;
+      case PlayButtonState.none:
+        iconData = Icons.play_arrow;
+        break;
+    }
+    return Stack(
+      children: [
+        coverArt != null
+            ? Center(
+          child: RotationTransition(
+            turns: _coverRotationController,
+            child: Container(
+              width: widget.size * 0.8,
+              height: widget.size * 0.8,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                image: DecorationImage(image: coverArt is Image ? (coverArt as Image).image : NetworkImage(''), fit: BoxFit.cover),
+              ),
+            ),
+          ),
+        )
+            : Container(),
+        Center(
+          child: Container(
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: coverArt==null?0.0:0.2),
+                  blurRadius: 8,
+                  spreadRadius: 1,
+                  offset: Offset(0, 2),
+                ),
+              ],
+            ),
+            child: RotationTransition(
+              turns: _iconRotationController,
+              child: Icon(iconData),
+            )
+            // Icon(iconData),
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _onTapDown(_) {
+    setState(() => _scale = 0.9);
+  }
+
+  void _onTapUp(_) {
+    setState(() => _scale = 1.0);
+    widget.onTap?.call();
+  }
+
+  void _onTapCancel() {
+    setState(() => _scale = 1.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final resolvedColor = widget.color ?? Theme.of(context).colorScheme.primary;
+    return GestureDetector(
+      onTapDown: _onTapDown,
+      onTapUp: _onTapUp,
+      onTapCancel: _onTapCancel,
+      child: AnimatedScale(
+        scale: _scale,
+        duration: const Duration(milliseconds: 120),
+        child: Container(
+          width: widget.size,
+          height: widget.size,
+          decoration: BoxDecoration(
+            color: resolvedColor,
+            shape: BoxShape.circle,
+            boxShadow: [BoxShadow(color: resolvedColor.withValues(alpha: 0.4), blurRadius: 8, offset: const Offset(0, 4))],
+          ),
+          child: Center(
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 300),
+              transitionBuilder: (child, animation) {
+                return ScaleTransition(
+                  scale: animation,
+                  child: FadeTransition(opacity: animation, child: child),
+                );
+              },
+              child: IconTheme(
+                data: IconThemeData(color: Colors.white, size: widget.size * 0.5),
+                child: _buildIcon(),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

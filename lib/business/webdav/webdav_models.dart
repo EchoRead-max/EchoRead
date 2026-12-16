@@ -1,0 +1,404 @@
+/// WebDAV href 路径工具。
+///
+/// 服务器返回的 href 形态不一：绝对 URL 或相对路径、百分号编码或原始 UTF-8、
+/// 带或不带末尾斜杠。这里统一成「已解码、以 / 开头、除根以外不带末尾斜杠」的
+/// 规范形式，App 内部只流转这种形式，发请求时再由 [WebDavConfig.uriFor] 编码。
+class WebDavHref {
+  WebDavHref._();
+
+  static final RegExp _origin = RegExp(r'^https?://[^/]+', caseSensitive: false);
+
+  /// 把任意形态的 href 规范化。根目录返回 `/`。
+  static String normalize(String raw) {
+    final withoutOrigin = raw.trim().replaceFirst(_origin, '');
+    final segments = withoutOrigin
+        .split('/')
+        .where((s) => s.isNotEmpty)
+        .map(decodeSegment)
+        .toList();
+    if (segments.isEmpty) return '/';
+    return '/${segments.join('/')}';
+  }
+
+  /// 解码一段路径。服务器返回了未转义的 `%` 等非法转义时按原文返回，不让一个
+  /// 文件名拖垮整个目录的解析。
+  static String decodeSegment(String segment) {
+    if (!segment.contains('%')) return segment;
+    try {
+      return Uri.decodeComponent(segment);
+    } on FormatException {
+      return segment;
+    } on ArgumentError {
+      return segment;
+    }
+  }
+
+  static List<String> split(String path) =>
+      path.split('/').where((s) => s.isNotEmpty).toList();
+
+  static String nameOf(String path) {
+    final parts = split(path);
+    return parts.isEmpty ? '/' : parts.last;
+  }
+}
+
+/// WebDAV 服务器配置。
+class WebDavConfig {
+  static const String schemeHttp = 'http';
+  static const String schemeHttps = 'https';
+
+  final String scheme;
+  final String host;
+  final int port;
+  final String rootPath;
+  final String username;
+  final String password;
+  final bool rememberPassword;
+
+  const WebDavConfig({
+    required this.scheme,
+    required this.host,
+    required this.port,
+    required this.rootPath,
+    required this.username,
+    required this.password,
+    required this.rememberPassword,
+  });
+
+  /// 规范化后的根路径段（已解码，去掉首尾斜杠）。
+  List<String> get rootSegments => WebDavHref.split(rootPath);
+
+  /// 展示用地址：scheme://host[:port][/root]，末尾不带斜杠。
+  String get baseUrl {
+    final root = rootSegments.map(Uri.encodeComponent).join('/');
+    final authority = '$scheme://$host${port > 0 ? ':$port' : ''}';
+    return root.isEmpty ? authority : '$authority/$root';
+  }
+
+  String get displayHost => '$host${port > 0 ? ':$port' : ''}';
+
+  /// 由规范路径拼出请求地址。[hrefPath] 是已解码的规范路径，这里逐段编码，
+  /// 所以书名里的空格、`#`、`?`、`%` 都不会拼出坏链接。
+  ///
+  /// [trailingSlash] 用于目录请求：部分反向代理只匹配带斜杠的前缀。
+  Uri uriFor(String hrefPath, {bool trailingSlash = false}) {
+    final segments = <String>[...rootSegments, ...WebDavHref.split(hrefPath)];
+    if (trailingSlash) segments.add('');
+    return Uri(
+      scheme: scheme,
+      host: host,
+      port: port > 0 ? port : null,
+      pathSegments: segments,
+    );
+  }
+
+  String urlFor(String hrefPath) => uriFor(hrefPath).toString();
+
+  /// 解析响应里的 Location（可能是相对地址）。
+  Uri resolveLocation(String location, Uri relativeTo) {
+    final target = Uri.tryParse(location);
+    if (target == null) return relativeTo;
+    if (target.hasScheme) return target;
+    return relativeTo.resolveUri(target);
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'scheme': scheme,
+        'host': host,
+        'port': port,
+        'rootPath': rootPath,
+        'username': username,
+        // 密码不进这份 JSON（走安全存储）；留空让老版本迁移逻辑认得出「已处理过」。
+        'password': '',
+        'rememberPassword': rememberPassword,
+      };
+
+  static WebDavConfig fromJson(Map<String, dynamic> json) {
+    return WebDavConfig(
+      // 非法/缺失的 scheme 一律按 https 处理，绝不明文回退 http。
+      scheme: json['scheme'] == schemeHttp ? schemeHttp : schemeHttps,
+      host: (json['host'] ?? '') as String,
+      port: switch (json['port']) {
+        int value => value,
+        num value => value.toInt(),
+        _ => int.tryParse('${json['port']}') ?? 0,
+      },
+      rootPath: (json['rootPath'] ?? '') as String,
+      username: (json['username'] ?? '') as String,
+      password: (json['password'] ?? '') as String,
+      rememberPassword: json['rememberPassword'] == true,
+    );
+  }
+}
+
+/// PROPFIND 返回的一个目录条目。
+class WebDavEntry {
+  /// 已解码的规范路径，以 / 开头，不带末尾斜杠。
+  final String hrefPath;
+
+  /// 解码后的显示名。
+  final String name;
+
+  final bool isCollection;
+
+  /// 文件字节数；目录或服务器未给出时为 null。
+  final int? contentLength;
+
+  const WebDavEntry({
+    required this.hrefPath,
+    required this.name,
+    required this.isCollection,
+    this.contentLength,
+  });
+
+  /// 缓存清单等处的持久化形态。
+  Map<String, dynamic> toJson() => {
+        'href': hrefPath,
+        'name': name,
+        'dir': isCollection,
+        'size': contentLength,
+      };
+
+  factory WebDavEntry.fromJson(Map<String, dynamic> json) => WebDavEntry(
+        hrefPath: (json['href'] ?? '') as String,
+        name: (json['name'] ?? '') as String,
+        isCollection: json['dir'] == true,
+        contentLength: json['size'] is int ? json['size'] as int : null,
+      );
+
+  /// 仅供缓存清单重建使用：路径未知时按书目录 + 相对路径拼出。
+  factory WebDavEntry.under(String dirPath, String relPath, {int? size}) {
+    final base = dirPath == '/' ? '' : dirPath;
+    return WebDavEntry(
+      hrefPath: '$base/$relPath',
+      name: WebDavHref.nameOf(relPath),
+      isCollection: false,
+      contentLength: size,
+    );
+  }
+
+  /// 相对于书目录 [bookPath] 的路径。书目录里直接放的文件就是文件名；子文件夹里的
+  /// 带目录（`CD2/03.mp3`）。收听进度和缓存清单都用它认文件——只看文件名的话，
+  /// 不同碟里的同名文件（每张碟都有 `01.mp3`）会互相认错。
+  String relPathUnder(String bookPath) {
+    final base = bookPath == '/' ? '' : bookPath;
+    if (hrefPath.length > base.length && hrefPath.startsWith('$base/')) {
+      return hrefPath.substring(base.length + 1);
+    }
+    return name;
+  }
+}
+
+/// 一本书的收听进度，只存本机（WebDAV 没有服务端进度）。
+class WebDavProgress {
+  final String bookPath;
+
+  /// 当前文件在播放列表里的下标。
+  final int fileIndex;
+
+  /// 当前文件名（不含目录）。早期版本只存了它，新数据以 [filePath] 为准。
+  final String fileName;
+
+  /// 当前文件相对书目录的路径（`CD2/03.mp3`）。恢复播放时优先按它定位：
+  /// 多碟的书每张碟都有 `01.mp3`，只看文件名会认到别的碟上。
+  final String filePath;
+
+  /// 文件内位置（秒）。
+  final double positionInFile;
+
+  /// 当前文件时长（秒），未知为 0。
+  final double fileDuration;
+
+  /// 保存进度时播放列表的文件数。
+  final int fileCount;
+
+  /// 播放列表只是已缓存的子集（离线）时为 true，这种进度不能判定「整本听完」。
+  final bool partialList;
+
+  /// 最后更新时间（ISO8601）。
+  final String updatedAt;
+
+  const WebDavProgress({
+    required this.bookPath,
+    required this.fileIndex,
+    required this.fileName,
+    this.filePath = '',
+    required this.positionInFile,
+    required this.fileDuration,
+    required this.fileCount,
+    required this.updatedAt,
+    this.partialList = false,
+  });
+
+  /// 整本听完：最后一个文件播到末尾，且播放列表是完整列表。
+  bool get isFinished =>
+      !partialList &&
+      fileCount > 0 &&
+      fileIndex >= fileCount - 1 &&
+      fileDuration > 0 &&
+      positionInFile >= fileDuration - 2.0;
+
+  /// 整本的收听比例 0~1（按「已听完的文件数 + 当前文件内比例」估算）。
+  double get fraction {
+    if (fileCount <= 0) return 0;
+    final completed = fileIndex.clamp(0, fileCount);
+    final inFile = fileDuration > 0 ? (positionInFile / fileDuration).clamp(0.0, 1.0) : 0.0;
+    return ((completed + inFile) / fileCount).clamp(0.0, 1.0);
+  }
+
+  Map<String, dynamic> toJson() => {
+        'bookPath': bookPath,
+        'fileIndex': fileIndex,
+        'fileName': fileName,
+        'fp': filePath,
+        'positionInFile': positionInFile,
+        'fileDuration': fileDuration,
+        'fileCount': fileCount,
+        'partial': partialList,
+        'updatedAt': updatedAt,
+      };
+
+  static WebDavProgress fromJson(Map<String, dynamic> json) {
+    return WebDavProgress(
+      bookPath: (json['bookPath'] ?? '') as String,
+      fileIndex: switch (json['fileIndex']) {
+        int value => value,
+        num value => value.toInt(),
+        _ => 0,
+      },
+      fileName: (json['fileName'] ?? '') as String,
+      filePath: (json['fp'] ?? '') as String,
+      positionInFile: switch (json['positionInFile']) {
+        num value => value.toDouble(),
+        _ => 0.0,
+      },
+      fileDuration: switch (json['fileDuration']) {
+        num value => value.toDouble(),
+        _ => 0.0,
+      },
+      fileCount: switch (json['fileCount']) {
+        int value => value,
+        num value => value.toInt(),
+        _ => 0,
+      },
+      partialList: json['partial'] == true,
+      updatedAt: (json['updatedAt'] ?? '') as String,
+    );
+  }
+
+  /// 由保存的进度算出从哪里开始。已经整本听完的书从头开始。
+  ///
+  /// 优先按 [filePath] 认当前文件（多碟的书每张碟都有 `01.mp3`，只看文件名会认错）。
+  /// 旧数据只有文件名：那时只有书目录里直接放的文件，文件名就是相对路径。
+  ///
+  /// 认不出来时还有两条退路——文件被挪进别的子文件夹（名字在整本书里只有一个）、
+  /// 当时的下标——但只在清单完整时用（[allowIndexFallback]）。清单只是已缓存的
+  /// 那一部分时，同名的文件、同一个下标都可能是另一集，宁可从头。
+  static ({int index, double position}) resolveStart(
+    WebDavProgress? progress,
+    List<WebDavEntry> files,
+    String bookPath, {
+    bool allowIndexFallback = true,
+  }) {
+    if (progress == null || files.isEmpty || progress.isFinished) return (index: 0, position: 0);
+    var index = -1;
+    final relPath = progress.filePath;
+    if (relPath.isNotEmpty) {
+      index = files.indexWhere((file) => file.relPathUnder(bookPath) == relPath);
+    }
+    final fileName = progress.fileName;
+    if (index < 0 && relPath.isEmpty && fileName.isNotEmpty) {
+      index = files.indexWhere((file) => file.relPathUnder(bookPath) == fileName);
+    }
+    if (index < 0 && allowIndexFallback && fileName.isNotEmpty) {
+      final sameName = [
+        for (var i = 0; i < files.length; i++)
+          if (files[i].name == fileName) i,
+      ];
+      if (sameName.length == 1) index = sameName.single;
+    }
+    if (index < 0 && allowIndexFallback && progress.fileIndex >= 0 && progress.fileIndex < files.length) {
+      index = progress.fileIndex;
+    }
+    if (index < 0) return (index: 0, position: 0);
+    return (index: index, position: progress.positionInFile < 0 ? 0.0 : progress.positionInFile);
+  }
+
+  /// 把载入起点收口到安全范围：越界/负数下标回 0，非法位置（负数/NaN/∞）归 0。
+  ///
+  /// [resolveStart] 的输出已保证安全，这里是给非续播路径的 [index] 和后续
+  /// 改动兜底的双保险——`Duration` 构造遇到 NaN/∞ 会直接抛异常。
+  static ({int index, double position}) clampStart(int index, double position, int fileCount) {
+    if (fileCount <= 0) return (index: 0, position: 0);
+    if (index < 0 || index >= fileCount) index = 0;
+    if (!position.isFinite || position < 0) position = 0;
+    return (index: index, position: position);
+  }
+}
+
+/// 睡眠定时停下时的现场：停在哪一集的什么位置，定时又是从哪一集的什么位置起起的。
+///
+/// 很多人开着定时就睡着了，第二天想从「定时开始的地方」重听，所以两个位置都记。
+class WebDavSleepStop {
+  const WebDavSleepStop({
+    required this.bookPath,
+    required this.bookName,
+    required this.startFilePath,
+    required this.startPosition,
+    required this.stopFilePath,
+    required this.stopPosition,
+    required this.mode,
+    required this.stoppedAt,
+  });
+
+  final String bookPath;
+  final String bookName;
+
+  /// 定时开始时的文件（相对书目录的路径）和文件内位置（秒）。
+  final String startFilePath;
+  final double startPosition;
+
+  /// 停下时的文件和位置（秒）。
+  final String stopFilePath;
+  final double stopPosition;
+
+  /// `timer`：倒计时到点；`chapter`：当前这一集播完。
+  final String mode;
+
+  /// 停下的时间（ISO8601）。
+  final String stoppedAt;
+
+  DateTime? get stoppedTime => DateTime.tryParse(stoppedAt);
+
+  Map<String, dynamic> toJson() => {
+        'bookPath': bookPath,
+        'bookName': bookName,
+        'startFile': startFilePath,
+        'startPos': startPosition,
+        'stopFile': stopFilePath,
+        'stopPos': stopPosition,
+        'mode': mode,
+        'at': stoppedAt,
+      };
+
+  static WebDavSleepStop? fromJson(Object? json) {
+    if (json is! Map) return null;
+    try {
+      final bookPath = (json['bookPath'] ?? '') as String;
+      if (bookPath.isEmpty) return null;
+      double number(Object? value) => value is num ? value.toDouble() : 0.0;
+      return WebDavSleepStop(
+        bookPath: bookPath,
+        bookName: (json['bookName'] ?? '') as String,
+        startFilePath: (json['startFile'] ?? '') as String,
+        startPosition: number(json['startPos']),
+        stopFilePath: (json['stopFile'] ?? '') as String,
+        stopPosition: number(json['stopPos']),
+        mode: json['mode'] == 'chapter' ? 'chapter' : 'timer',
+        stoppedAt: (json['at'] ?? '') as String,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
