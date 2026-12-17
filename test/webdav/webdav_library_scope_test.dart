@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:audio_service/audio_service.dart';
 import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_bookmarks.dart';
@@ -150,6 +151,45 @@ void main() {
 
       await switchTo(cfg('a.example.com'));
       expect(WebDavListenLog.history(), hasLength(1), reason: '切回 A 历史还在');
+    });
+
+    test('切换书库后第一次心跳不被上一个书库的落盘节流挡住', () async {
+      final originalNow = WebDavListenLog.now;
+      addTearDown(() => WebDavListenLog.now = originalNow);
+      var clock = DateTime(2026, 12, 12, 10);
+      WebDavListenLog.now = () => clock;
+
+      MediaItem item(String path, String name) => MediaItem(
+            id: path,
+            title: name,
+            extras: {
+              'sourceType': WebDavListenLog.sourceType,
+              'webdavBookPath': path,
+              'webdavBookName': name,
+              'webdavFilePath': '01.mp3',
+            },
+          );
+
+      await switchTo(cfg('a.example.com'));
+      final a = item('/dav/A', 'A');
+      WebDavListenLog.onPlayerState(true, a);
+      clock = clock.add(const Duration(seconds: 2));
+      WebDavListenLog.heartbeat(); // 落盘 A，并把节流时间推到当前
+      WebDavListenLog.onPlayerState(false, a);
+
+      await switchTo(cfg('b.example.com'));
+      final b = item('/dav/B', 'B');
+      WebDavListenLog.onPlayerState(true, b);
+      clock = clock.add(const Duration(seconds: 2));
+      WebDavListenLog.heartbeat(); // 换书库后的第一笔必须落盘
+      WebDavListenLog.resetCache();
+
+      final days = WebDavListenLog.days();
+      expect(
+        days.values.any((day) => day.books.containsKey('/dav/B')),
+        isTrue,
+        reason: '新书库的时长不能被旧书库的节流吞掉',
+      );
     });
 
     test('存储里混进坏日期键/坏数值时不崩，也不拖垮其它记录', () async {

@@ -122,6 +122,9 @@ class WebDavListenLog {
     _history = null;
     _days = null;
     _books = null;
+    // 换书库后的第一次落盘不能被上一个书库的 5 分钟节流挡住，否则新书库刚听
+    // 的时长可能一直留在内存里。
+    _lastPersistAt = DateTime.fromMillisecondsSinceEpoch(0);
   }
 
   // ------------------------------------------------------------ 播放历史

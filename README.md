@@ -4,7 +4,7 @@ EchoRead 是一个**单源、无账号、本地优先**的 WebDAV 有声书播�
 
 它把你自己整理在 WebDAV 上的有声书目录——NAS、Nextcloud / ownCloud、Alist、CloudDrive2 等——直接变成书架：自动识别书、多碟连播、边听边缓存、锁屏与耳机控制、睡眠定时、收听统计。没有云端账号，不上传任何媒体；配置、进度、缓存和统计都留在本机。
 
-- 版本：`1.2.0+16`
+- 版本：`1.2.1+17`
 - 技术栈：Flutter `3.50.3` / Dart `3.14`
 - 平台：iOS 13+；Android（Flutter 默认 minSdk）
 - 仓库：<https://github.com/EchoRead-max/EchoRead>
