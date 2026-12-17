@@ -4,6 +4,13 @@ name: iOS build (unsigned IPA)
 
 on:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        # macos-latest 偶尔会长时间排不到 runner（约 15 分钟后被取消）；
+        # 手动触发时可以换 macos-14 / macos-15 / macos-13 重试。
+        description: 'macOS runner label'
+        required: false
+        default: 'macos-latest'
   push:
     branches: [master, main]
 
@@ -54,7 +61,7 @@ jobs:
           retention-days: 30
 
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
