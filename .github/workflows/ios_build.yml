@@ -38,8 +38,6 @@ jobs:
         run: dart run tool/check_encoding.dart
 
       - name: Fetch dependencies
-        env:
-          PUB_HOSTED_URL: https://pub.flutter-io.cn
         run: flutter pub get --enforce-lockfile
 
       - name: Analyze
@@ -79,10 +77,8 @@ jobs:
         run: dart run tool/check_encoding.dart
 
       - name: Fetch dependencies
-        # 用和本地同一套镜像源 + 强制按 pubspec.lock 解析：
+        # 用 pub.dev 官方源 + 强制按 pubspec.lock 解析：
         # 否则 CI 会重新解析依赖、漂移到没验证过的新版本（dio 5.11 就是这样炸的）。
-        env:
-          PUB_HOSTED_URL: https://pub.flutter-io.cn
         run: flutter pub get --enforce-lockfile
 
       - name: i18n check
@@ -96,8 +92,6 @@ jobs:
         run: flutter test
 
       - name: Build unsigned archive
-        env:
-          PUB_HOSTED_URL: https://pub.flutter-io.cn
         run: flutter build ipa --release --no-codesign --build-number=$GITHUB_RUN_NUMBER
 
       - name: Package unsigned IPA
