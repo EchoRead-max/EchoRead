@@ -457,7 +457,8 @@ class WebDavProgress {
       ];
       if (sameName.length == 1) index = sameName.single;
     }
-    if (index < 0 && progress.fileIndex >= 0 && progress.fileIndex < files.length) {
+    if (index < 0 && !progress.partialList && progress.fileIndex >= 0 && progress.fileIndex < files.length) {
+      // partial 进度的下标是「缓存子集」里的位置，不能拿来套完整清单。
       index = progress.fileIndex;
     }
     return index < 0 ? 0 : index;

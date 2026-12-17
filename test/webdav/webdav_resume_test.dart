@@ -136,6 +136,19 @@ void main() {
       expect(WebDavProgress.cacheStartIndex(midway, files, book), 2);
       expect(WebDavProgress.cacheStartIndex(null, files, book), 0);
       expect(WebDavProgress.cacheStartIndex(midway, const [], book), 0);
+      final partial = WebDavProgress(
+        bookPath: book,
+        fileIndex: 2,
+        fileName: '',
+        filePath: '',
+        positionInFile: 0,
+        fileDuration: 600,
+        fileCount: 2,
+        partialList: true,
+        updatedAt: '',
+      );
+      expect(WebDavProgress.cacheStartIndex(partial, files, book), 0,
+          reason: 'partial 进度的下标是缓存子集里的位置，不能套完整清单');
     });
   });
 

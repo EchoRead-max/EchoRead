@@ -112,6 +112,75 @@ void main() {
     if (await temp.exists()) await temp.delete(recursive: true);
   });
 
+  test('服务器版本变了：本地旧文件判为过期并可被删除', () async {
+    final data = bytes(4096, 91);
+    dav.files['$book/x.mp3'] = data;
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: [WebDavEntry.under(book, 'x.mp3', size: data.length)],
+      manual: true,
+    );
+    await done.future.timeout(const Duration(seconds: 30));
+    final dir = await bookDir();
+    final manifestFile = File('${dir.path}${Platform.pathSeparator}manifest.json');
+    final manifest = jsonDecode(await manifestFile.readAsString()) as Map<String, dynamic>;
+    final files = manifest['files'] as Map<String, dynamic>;
+    final meta = Map<String, dynamic>.from(files['x.mp3'] as Map);
+    meta['etag'] = '"old"';
+    files['x.mp3'] = meta;
+    await manifestFile.writeAsString(jsonEncode(manifest));
+
+    final scopeKey = WebDavApi(config).scopeKey;
+    final freshEntry = WebDavEntry.under(book, 'x.mp3', size: data.length, etag: '"new"');
+    final stale = await WebDavCacheManager.stalePathsFor(book, [freshEntry], scopeKey: scopeKey);
+    expect(stale, {'x.mp3'});
+
+    await WebDavCacheManager.discardCachedFiles(book, stale, scopeKey: scopeKey);
+    final target = File(WebDavCacheManager.localFilePath(dir, 'x.mp3'));
+    expect(await target.exists(), isFalse, reason: '过期文件已删除，播放会回退到网络源');
+  });
+
+  test('手动缓存起点不会被自动预取合并推走', () async {
+    WebDavNetwork.status.value = WebDavNetworkType.wifi;
+    final entries = [for (var i = 0; i < 10; i++) WebDavEntry.under(book, 'w$i.mp3', size: 16 * 1024)];
+    for (var i = 0; i < 10; i++) {
+      dav.files['$book/w$i.mp3'] = bytes(16 * 1024, 300 + i);
+    }
+    dav.chunkSize = 1024;
+    dav.hold('$book/w0.mp3', afterBytes: 4096);
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: entries,
+      manual: true,
+      priorityStartIndex: 0,
+      limit: 3,
+    );
+    await dav.held!.future.timeout(const Duration(seconds: 20));
+
+    // 模拟播放推进到第 7 集触发的自动预取合并：不能把手动范围改成 7..9。
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: entries,
+      priorityStartIndex: 7,
+      autoAhead: 5,
+    );
+    dav.release();
+    await done.future.timeout(const Duration(seconds: 30));
+
+    final dir = await bookDir();
+    final cached = await WebDavCacheManager.cachedFilesIn(dir);
+    expect(cached.keys.toSet(), {'w0.mp3', 'w1.mp3', 'w2.mp3'},
+        reason: '用户手动选的“从第 0 集往后 3 集”必须保持固定');
+  });
+
   test('完整性按期望文件集合判断：数量相同但换了文件不算完整', () async {
     final dir = await scopedDir();
     await dir.create(recursive: true);
@@ -133,8 +202,11 @@ void main() {
     }));
 
     final summary = (await WebDavCacheManager.cacheSummaryOf(book, scopeKey: WebDavApi(config).scopeKey))!;
-    expect(summary.cached, 3);
+    expect(summary.cached, 2, reason: 'd.mp3 不在期望集合里，不能算已缓存');
     expect(summary.isComplete, isFalse, reason: '期望的 b.mp3 不在磁盘上');
+    final chip = await WebDavCacheManager.cachedManifestCountOf(book, scopeKey: WebDavApi(config).scopeKey, verifyDisk: true);
+    expect(chip!.cached, 2);
+    expect(chip.isComplete, isFalse);
     final cached = await WebDavCacheManager.loadCachedEntries(book, scopeKey: WebDavApi(config).scopeKey);
     expect(cached.map((entry) => entry.relPathUnder(book)), ['a.mp3', 'c.mp3'],
         reason: '不在期望集合里的 d.mp3 不能混进离线列表');

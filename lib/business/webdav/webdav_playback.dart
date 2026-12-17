@@ -62,6 +62,9 @@ class WebDavNowPlaying {
   /// 封面在 WebDAV 上，取图时要带认证头。
   final bool coverNeedsAuth;
 
+  /// 当前队列所属书库（服务器/根路径/账号）的隔离键；旧数据可能为空。
+  final String scopeKey;
+
   const WebDavNowPlaying({
     required this.bookPath,
     required this.bookName,
@@ -71,6 +74,7 @@ class WebDavNowPlaying {
     required this.partial,
     required this.coverUrl,
     required this.coverNeedsAuth,
+    this.scopeKey = '',
   });
 }
 
@@ -251,6 +255,7 @@ class WebDavPlayback {
       partial: extras['webdavPartial'] == true,
       coverUrl: extras['webdavCoverUrl'] as String? ?? '',
       coverNeedsAuth: extras['webdavCoverAuth'] == true,
+      scopeKey: extras['webdavScopeKey'] as String? ?? '',
     );
   }
 
@@ -367,16 +372,17 @@ class WebDavPlayback {
   ///
   /// 缓存已经是整本：直接用缓存，不用等网络，没网也一样。否则联网取完整清单；
   /// 取不到（断网、服务器没响应）退回缓存里有的那几集，[partial] 标成不完整。
-  static Future<({List<WebDavEntry> files, bool partial, int cachedCount})> prepareResume(
+  static Future<({List<WebDavEntry> files, bool partial, int cachedCount, bool usedCache})> prepareResume(
     WebDavConfig config,
     String bookPath,
   ) async {
     // 缓存按书库（服务器/账号）隔离，读写都带这份配置的 scope。
     final scopeKey = WebDavApi(config).scopeKey;
     final progress = WebDavStore.loadProgress(bookPath, scopeKey: scopeKey);
-    final dir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: scopeKey);
-    final cached = dir == null ? const <WebDavEntry>[] : await WebDavCacheManager.loadCachedEntries(bookPath, scopeKey: scopeKey);
-    final summary = dir == null ? null : await WebDavCacheManager.cacheSummaryOf(bookPath, scopeKey: scopeKey);
+    // 一次 reconcile 同时拿条目和统计：启动恢复以前要为此扫两遍缓存目录。
+    final snapshot = await WebDavCacheManager.cacheSnapshot(bookPath, scopeKey: scopeKey);
+    final cached = snapshot?.entries ?? const <WebDavEntry>[];
+    final summary = snapshot?.summary;
     final plan = planLaunch(
       progress: progress,
       cached: cached,
@@ -384,19 +390,21 @@ class WebDavPlayback {
       cacheComplete: summary?.complete,
       offline: WebDavNetwork.isOffline,
     );
-    if (plan.useCache) return (files: cached, partial: plan.partial, cachedCount: cached.length);
+    if (plan.useCache) {
+      return (files: cached, partial: plan.partial, cachedCount: cached.length, usedCache: true);
+    }
     try {
       final playlist = await listBookPlaylist(config, bookPath).timeout(_listTimeout);
       // 目录展开超限/列目录失败的书清单不完整：照常续播，但要按部分列表
       // 传下去，不能当整本书——听完判定/自动缓存都会失真。
-      return (files: playlist.files, partial: !playlist.complete, cachedCount: cached.length);
+      return (files: playlist.files, partial: !playlist.complete, cachedCount: cached.length, usedCache: false);
     } catch (e) {
       LogUtils.loge('WEBDAV', 'list for resume failed, fall back to cache: $e');
       // 本地一份缓存都没有时（第一次听/换的新书），回退只会给出空清单，
       // 让用户看到的是「没有音频」这种假原因。把真实原因（超时/HTTP错误）
       // 抛出去，界面才能提示重试；有缓存的书才走回退。
       if (cached.isEmpty) rethrow;
-      return (files: cached, partial: true, cachedCount: cached.length);
+      return (files: cached, partial: true, cachedCount: cached.length, usedCache: true);
     }
   }
 
@@ -418,7 +426,7 @@ class WebDavPlayback {
       if (prepared.files.isEmpty) return;
       final sleepStop = WebDavStore.loadSleepStop();
       final stoppedByTimer = sleepStop != null && sleepStop.bookPath == bookPath;
-      await play(
+      final result = await play(
         config: config,
         bookPath: bookPath,
         bookName: bookName,
@@ -427,22 +435,72 @@ class WebDavPlayback {
         resume: true,
         partialList: prepared.partial,
       );
+      // 缓存的“完整”只能证明清单里的路径都下过，不能证明服务器没换过内容。
+      // 已经用缓存起播后，后台再对一次清单：内容变了/增删集时用新清单重载。
+      if (result == WebDavPlayResult.ok && prepared.usedCache && !WebDavNetwork.isOffline) {
+        unawaited(revalidateCacheResume(config, bookPath));
+      }
     } catch (e) {
       LogUtils.loge('WEBDAV', 'resume on launch failed: $e');
     }
+  }
+
+  /// 用完整性缓存起播后的后台校验：网络清单和本地缓存不一致时重载到新清单。
+  ///
+  /// 不阻塞启动/播放；网络失败、用户换书、正在载入时直接放弃。只处理完整清单，
+  /// 截断清单不能替换当前播放队列。
+  static Future<void> revalidateCacheResume(WebDavConfig config, String bookPath) async {
+    final generation = _generation;
+    final extras = _currentExtras();
+    if (extras['webdavBookPath'] != bookPath || _partial || _loading || WebDavNetwork.isOffline) return;
+    final book_files.WebDavBookPlaylist playlist;
+    try {
+      playlist = await listBookPlaylist(config, bookPath).timeout(_listTimeout);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'revalidate cache resume failed: $e');
+      return;
+    }
+    if (generation != _generation || _partial || _loading || WebDavNetwork.isOffline) return;
+    final nowExtras = _currentExtras();
+    if (nowExtras['webdavBookPath'] != bookPath || !playlist.complete) return;
+    final currentPath = nowExtras['webdavFilePath'] as String? ?? '';
+    final decision = book_files.decidePartialUpgrade(
+      current: _files,
+      next: playlist.files,
+      bookPath: bookPath,
+      playingPath: currentPath,
+    );
+    final scopeKey = WebDavApi(config).scopeKey;
+    final stale = await WebDavCacheManager.stalePathsFor(bookPath, playlist.files, scopeKey: scopeKey);
+    if (decision == book_files.PartialUpgrade.none && stale.isEmpty) return;
+    await flush();
+    if (generation != _generation) return;
+    await play(
+      config: config,
+      bookPath: bookPath,
+      bookName: nowExtras['webdavBookName'] as String? ?? '',
+      audioFiles: playlist.files,
+      autoPlay: _wantPlaying,
+      resume: true,
+      partialList: false,
+    );
   }
 
   /// 手动缓存从哪一集开始：正在播的书用当前集（按相对路径校验），否则用保存的进度。
   /// 已经听过的集不再缓存；整本听完时也从最后一集开始，而不是回到第 0 集。
   static int cacheStartIndex(WebDavConfig config, String bookPath, List<WebDavEntry> files) {
     if (files.isEmpty) return 0;
+    final scopeKey = WebDavApi(config).scopeKey;
     final now = nowPlaying();
-    if (now != null && now.bookPath == bookPath) {
+    // 同路径的书可能在两台服务器上：正在播的必须属于同一书库，不能拿另一台的
+    // 当前集来定起点（旧数据没有 scopeKey 时按兼容处理）。
+    final sameScope = now != null && (now.scopeKey.isEmpty || now.scopeKey == scopeKey);
+    if (now != null && sameScope && now.bookPath == bookPath) {
       final byPath = files.indexWhere((file) => file.relPathUnder(bookPath) == now.filePath);
       if (byPath >= 0) return byPath;
       if (now.fileIndex >= 0 && now.fileIndex < files.length) return now.fileIndex;
     }
-    final progress = WebDavStore.loadProgress(bookPath, scopeKey: WebDavApi(config).scopeKey);
+    final progress = WebDavStore.loadProgress(bookPath, scopeKey: scopeKey);
     return WebDavProgress.cacheStartIndex(progress, files, bookPath);
   }
 
@@ -492,6 +550,7 @@ class WebDavPlayback {
       position = clamped.position;
 
       final auth = WebDavApi(config).authHeaders;
+      final scopeKey = WebDavApi(config).scopeKey;
       final meta = WebDavMetadata.display(bookPath, bookName);
       final title = meta.title.isNotEmpty ? meta.title : bookName;
       final author = meta.author;
@@ -503,10 +562,23 @@ class WebDavPlayback {
           : (hasDavCover ? config.uriFor(savedCoverHref) : null);
       final coverNeedsAuth = metaCover.isEmpty && hasDavCover;
 
-      final cachedDir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: WebDavApi(config).scopeKey);
+      final cachedDir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: scopeKey);
       final cached = cachedDir == null
-          ? const <String, int>{}
+          ? <String, int>{}
           : await WebDavCacheManager.cachedFilesIn(cachedDir);
+      // 服务器原地换过内容（ETag/Last-Modified/大小变了）：本地那份不能再用。
+      // 删掉过期文件并回退成网络源；自动缓存会在后续窗口重新下载它。
+      var stalePaths = const <String>{};
+      if (cachedDir != null && cached.isNotEmpty) {
+        final stale = await WebDavCacheManager.stalePathsFor(bookPath, audioFiles, scopeKey: scopeKey);
+        if (stale.isNotEmpty) {
+          await WebDavCacheManager.discardCachedFiles(bookPath, stale, scopeKey: scopeKey);
+          for (final relPath in stale) {
+            cached.remove(relPath);
+          }
+          stalePaths = stale;
+        }
+      }
       // 这一份队列里还有多少集要靠网络：断网时只有当前集在缓存里才切到缓存队列。
       final allCached = audioFiles.every((entry) => cached.containsKey(entry.relPathUnder(bookPath)));
       _bookFullyCached = !partialList && allCached;
@@ -533,6 +605,7 @@ class WebDavPlayback {
             'sourceType': sourceType,
             'webdavBookPath': bookPath,
             'webdavBookName': bookName,
+            'webdavScopeKey': scopeKey,
             'webdavFileIndex': i,
             'webdavFileCount': fileCount,
             'webdavFileName': entry.name,
@@ -631,6 +704,7 @@ class WebDavPlayback {
             priorityStartIndex: index,
             priority: true,
             autoAhead: WebDavCacheManager.autoCacheAhead,
+            refreshPaths: stalePaths,
             knownCached: cached,
           );
         }
@@ -927,25 +1001,32 @@ class WebDavPlayback {
       position = good.position;
     }
     if (relPath.isEmpty) return;
-    final List<WebDavEntry> cached;
+    final rel = relPath;
+    final List<WebDavEntry> cachedList;
     try {
-      cached = await WebDavCacheManager.loadCachedEntries(bookPath, scopeKey: WebDavApi(config).scopeKey);
+      var cached = await WebDavCacheManager.loadCachedEntries(bookPath, scopeKey: WebDavApi(config).scopeKey);
+      final stale = await WebDavCacheManager.stalePathsFor(bookPath, _files, scopeKey: WebDavApi(config).scopeKey);
+      if (stale.isNotEmpty) {
+        await WebDavCacheManager.discardCachedFiles(bookPath, stale, scopeKey: WebDavApi(config).scopeKey);
+        cached = [for (final entry in cached) if (!stale.contains(entry.relPathUnder(bookPath))) entry];
+      }
+      cachedList = cached;
     } catch (e) {
       LogUtils.loge('WEBDAV', 'downgrade to cache failed: $e');
       return;
     }
-    if (generation != _generation || _loading || cached.isEmpty) return;
-    final index = cached.indexWhere((entry) => entry.relPathUnder(bookPath) == relPath);
+    if (generation != _generation || _loading || cachedList.isEmpty) return;
+    final index = cachedList.indexWhere((entry) => entry.relPathUnder(bookPath) == rel);
     if (index < 0) return; // 当前集不在缓存里，不能跳到别的集
-    if (_partial && _files.length == cached.length) return;
-    LogUtils.log('WEBDAV', 'offline: switch to ${cached.length} cached files at $relPath');
+    if (_partial && _files.length == cachedList.length) return;
+    LogUtils.log('WEBDAV', 'offline: switch to ${cachedList.length} cached files at $rel');
     await flush();
     if (generation != _generation) return;
     await play(
       config: config,
       bookPath: bookPath,
       bookName: extras['webdavBookName'] as String? ?? '',
-      audioFiles: cached,
+      audioFiles: cachedList,
       startIndex: index,
       seekSeconds: position,
       autoPlay: _wantPlaying,
@@ -973,6 +1054,7 @@ class WebDavPlayback {
       current: _files,
       next: playlist.files,
       bookPath: bookPath,
+      playingPath: extras['webdavFilePath'] as String? ?? '',
     );
     if (decision == book_files.PartialUpgrade.none) return;
     if (decision == book_files.PartialUpgrade.markComplete) {

@@ -365,6 +365,37 @@ void main() {
       PartialUpgrade.none,
       reason: '当前队列有重复路径，不能升级',
     );
+    expect(
+      decidePartialUpgrade(current: [a, b], next: [a, c], bookPath: book, playingPath: 'a.mp3'),
+      PartialUpgrade.reload,
+      reason: '服务器删掉旧集但当前正在播的集还在新清单里：可以换到新队列',
+    );
+    expect(
+      decidePartialUpgrade(current: [a, b], next: [a, c], bookPath: book, playingPath: 'b.mp3'),
+      PartialUpgrade.none,
+      reason: '正在播的集已经被服务器删除：先保持现状，别把播放位置跳到别的集',
+    );
+  });
+
+  test('iOS 大小写同名路径：标记 unsafeNames，不能当完整缓存', () async {
+    final top = [file('A.mp3'), file('a.mp3')];
+    final ios = await buildWebDavPlaylist(
+      list: list,
+      bookPath: book,
+      topEntries: top,
+      ios: true,
+    );
+    expect(ios.unsafeNames, isTrue);
+    expect(ios.complete, isFalse);
+
+    final android = await buildWebDavPlaylist(
+      list: list,
+      bookPath: book,
+      topEntries: top,
+      ios: false,
+    );
+    expect(android.unsafeNames, isFalse);
+    expect(android.complete, isTrue, reason: 'Android 文件系统区分大小写，不应误判');
   });
 
   test('1000 集：自然排序连续、无重复、离线顺序一致', () async {

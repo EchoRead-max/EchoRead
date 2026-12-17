@@ -4,7 +4,7 @@ EchoRead 是一个**单源、无账号、本地优先**的 WebDAV 有声书播�
 
 它把你自己整理在 WebDAV 上的有声书目录——NAS、Nextcloud / ownCloud、Alist、CloudDrive2 等——直接变成书架：自动识别书、多碟连播、边听边缓存、锁屏与耳机控制、睡眠定时、收听统计。没有云端账号，不上传任何媒体；配置、进度、缓存和统计都留在本机。
 
-- 版本：`1.2.3+19`
+- 版本：`1.2.4+20`
 - 技术栈：Flutter `3.50.3` / Dart `3.14`
 - 平台：iOS 13+；Android（Flutter 默认 minSdk）
 - 仓库：<https://github.com/EchoRead-max/EchoRead>
@@ -230,7 +230,7 @@ flutter build ipa --release --no-codesign
 ```
 
 - **CI**：`.github/workflows/ios_build.yml`，推送到 `main` / `master` 自动构建未签名 IPA 和 APK；提交信息包含 `[skip ci]` 可跳过本次 CI。
-- **测试**：当前 279 项回归测试，覆盖 WebDAV 解析 / 认证失败 / 重定向、缓存下载 / 断点续传 / 取消 / 清单对账 / ETag / 残片版本、目录缓存过期、书库隔离、播放队列、进度恢复、安全存储、安全音频流源、i18n 引用与占位符等。
+- **测试**：当前 282 项回归测试，覆盖 WebDAV 解析 / 认证失败 / 重定向、缓存下载 / 断点续传 / 取消 / 清单对账 / ETag / 残片版本、目录缓存过期、书库隔离、播放队列、进度恢复、安全存储、安全音频流源、i18n 引用与占位符等。
 - **产物**：`build/app/outputs/flutter-apk/app-release.apk`；CI 会把 `Runner.app` 打成 `echoread-unsigned.ipa`。
 
 ---

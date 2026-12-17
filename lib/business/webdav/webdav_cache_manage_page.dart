@@ -129,6 +129,10 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
       confirmColor: AppUi.danger(context),
     );
     if (confirmed != true || !mounted) return;
+    if (WebDavPlayback.nowPlaying() != null) {
+      await _showPlayingBookWarning();
+      if (!mounted) return;
+    }
     setState(() => _clearing = true);
     final ok = await WebDavCacheManager.deleteAll();
     if (!mounted) return;

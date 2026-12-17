@@ -89,7 +89,7 @@
     "cache_limit": "Cache limit",
     "cache_limit_sub": "Removes the least recently played books when over the limit; the playing book is never removed",
     "cache_limit_unlimited": "Unlimited",
-    "storage_low": "Not enough storage — caching paused. It will resume after you free up space.",
+    "storage_low": "Not enough storage — caching paused. Free up space and tap cache again.",
     "disconnect_credential_failed": "Disconnected, but the old password could not be removed from the system keychain. Try again later or reinstall the app.",
     "autoplay": "Resume on launch",
     "autoplay_sub": "Continue last book when opening the app",

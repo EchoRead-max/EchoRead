@@ -89,7 +89,7 @@
     "cache_limit": "缓存上限",
     "cache_limit_sub": "超出后按最后收听时间清理旧缓存；正在播放的书不动",
     "cache_limit_unlimited": "不限",
-    "storage_low": "存储空间不足，已暂停缓存；清理空间后会自动继续",
+    "storage_low": "存储空间不足，缓存已暂停；清理空间后请重新点击缓存",
     "disconnect_credential_failed": "连接已断开，但系统钥匙串里的旧密码未能清除；建议稍后重试或卸载重装",
     "autoplay": "启动时继续上次收听",
     "autoplay_sub": "打开APP自动续播上次的书",

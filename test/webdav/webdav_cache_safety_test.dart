@@ -72,20 +72,22 @@ void main() {
     return dir;
   }
 
-  test('清系统缓存：清单丢了但目录里有音频的书目录幸存（含一级子目录）', () async {
+  test('清系统缓存：清单丢了但目录里有音频的书目录幸存（含多层子目录）', () async {
     final root = await WebDavCacheManager.cacheRoot();
     // 清单被系统回收/写坏，但音频还在——清系统缓存绝不能把它当残留删掉。
     final dir = await createBookDir(
       root.path,
       '/book',
       '书名',
-      ['01.mp3', 'CD1/01.mp3'],
+      ['01.mp3', 'CD1/01.mp3', 'CD1/Sub/02.mp3'],
       withManifest: false,
     );
     expect(await WebDavCacheManager.deleteSystemCache(), isTrue);
     expect(await dir.exists(), isTrue, reason: '有音频的目录不能被「清系统缓存」误删');
     expect(await File('${dir.path}/01.mp3').exists(), isTrue);
     expect(await File('${dir.path}/CD1/01.mp3').exists(), isTrue);
+    expect(await File('${dir.path}/CD1/Sub/02.mp3').exists(), isTrue,
+        reason: '多碟/多级目录里的音频同样不能被误删');
   });
 
   test('清系统缓存：真正的残留被清掉，带清单的书、scope 目录和封面各归各位', () async {

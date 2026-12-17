@@ -165,11 +165,11 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
     final counts = <String, int>{};
     final complete = <String>{};
     for (final folder in folders) {
-      final summary = await WebDavCacheManager.cachedManifestCountOf(folder, scopeKey: _scopeKey);
+      final summary = await WebDavCacheManager.cachedManifestCountOf(folder, scopeKey: _scopeKey, verifyDisk: true);
       if (!mounted || generation != _loadGeneration) return;
       if (summary == null || summary.cached <= 0) continue;
       counts[folder] = summary.cached;
-      if (summary.total != null && summary.cached >= summary.total!) complete.add(folder);
+      if (summary.isComplete) complete.add(folder);
     }
     if (!mounted || generation != _loadGeneration) return;
     setState(() {

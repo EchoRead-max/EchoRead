@@ -519,6 +519,10 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         return;
       }
       if (result != WebDavPlayResult.ok || !mounted) return;
+      if (prepared.usedCache && !WebDavNetwork.isOffline) {
+        // 缓存完整也可能是旧的：起播后后台对一次服务器清单。
+        unawaited(WebDavPlayback.revalidateCacheResume(config, bookPath));
+      }
       _refreshRowCaches();
       await _push(const Player());
     } catch (e) {

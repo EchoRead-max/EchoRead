@@ -80,6 +80,7 @@ class WebDavBookPlaylist {
     required this.groups,
     this.failedFolders = 0,
     this.truncated = false,
+    this.unsafeNames = false,
   });
 
   /// 全书能播的文件，按播放顺序。
@@ -92,14 +93,15 @@ class WebDavBookPlaylist {
   /// 子文件夹太多，超过上限没有继续展开。
   final bool truncated;
 
+  /// 文件名只在大小写上不同（`A.mp3` / `a.mp3`）。iOS 默认文件系统大小写
+  /// 不敏感，落盘会互相覆盖；这种书不能当完整缓存，也不应自动缓存。
+  final bool unsafeNames;
+
   bool get isEmpty => files.isEmpty;
 
-  /// 清单是否可信地完整：没截断、没列失败的目录、文件路径没有重复。
-  ///
-  /// 这个值由遍历结果统一计算，调用方不能自己「声明完整」——离线子集、截断
-  /// 列表、服务器返回重复条目都必须判为不完整。
+  /// 清单是否可信地完整：没截断、没列失败、文件路径没有重复、没有大小写冲突。
   bool get complete {
-    if (truncated || failedFolders > 0) return false;
+    if (truncated || failedFolders > 0 || unsafeNames) return false;
     if (files.any((file) => file.hrefPath.isEmpty)) return false;
     final paths = <String>{};
     for (final file in files) {
@@ -132,6 +134,7 @@ PartialUpgrade decidePartialUpgrade({
   required List<WebDavEntry> current,
   required List<WebDavEntry> next,
   required String bookPath,
+  String? playingPath,
 }) {
   if (current.isEmpty || next.isEmpty) return PartialUpgrade.none;
   final currentPaths = <String>{};
@@ -142,7 +145,14 @@ PartialUpgrade decidePartialUpgrade({
   for (final file in next) {
     if (!nextPaths.add(file.relPathUnder(bookPath))) return PartialUpgrade.none;
   }
-  if (!nextPaths.containsAll(currentPaths)) return PartialUpgrade.none;
+  if (!nextPaths.containsAll(currentPaths)) {
+    // 服务器删掉/改名了旧集：不能因为旧清单多出文件就永远停在 partial。
+    // 只要当前正在播的那一集还在新清单里，就换成新队列（丢掉已不存在的旧集）。
+    if (playingPath == null || playingPath.isEmpty || !nextPaths.contains(playingPath)) {
+      return PartialUpgrade.none;
+    }
+    return PartialUpgrade.reload;
+  }
   return nextPaths.length == currentPaths.length ? PartialUpgrade.markComplete : PartialUpgrade.reload;
 }
 
@@ -180,6 +190,7 @@ Future<WebDavBookPlaylist> buildWebDavPlaylist({
       files: files,
       // 一本空书也保留一个空组：界面按组渲染，别让调用方处理 null。
       groups: groups.isEmpty ? [const WebDavBookGroup(title: '', startIndex: 0, count: 0)] : groups,
+      unsafeNames: ios && _hasCaseInsensitiveDuplicate(files),
     );
   }
 
@@ -195,7 +206,17 @@ Future<WebDavBookPlaylist> buildWebDavPlaylist({
     groups: groups,
     failedFolders: walker.failed,
     truncated: walker.truncated,
+    unsafeNames: ios && _hasCaseInsensitiveDuplicate(files),
   );
+}
+
+/// iOS 默认 APFS 大小写不敏感：只在大小写上不同的路径会落到同一个本地文件。
+bool _hasCaseInsensitiveDuplicate(List<WebDavEntry> files) {
+  final seen = <String>{};
+  for (final file in files) {
+    if (!seen.add(file.hrefPath.toLowerCase())) return true;
+  }
+  return false;
 }
 
 /// 离线时把本地已有文件的相对路径排回播放顺序。
