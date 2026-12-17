@@ -91,10 +91,33 @@ void main() {
 
   test('配置变化会通知（首屏网关据此切换书架/配置页）', () async {
     var notified = 0;
-    WebDavStore.revision.addListener(() => notified++);
+    void listener() => notified++;
+    WebDavStore.revision.addListener(listener);
+    addTearDown(() => WebDavStore.revision.removeListener(listener));
     await WebDavStore.saveConfig(config(password: 'x'));
-    WebDavStore.clearConfig();
+    await WebDavStore.clearConfig();
     expect(notified, 2);
+  });
+
+  test('保存配置：通知到达时配置已经落盘可读（首次配置不会停在配置页）', () async {
+    WebDavConfig? seen;
+    void listener() => seen = WebDavStore.loadConfig();
+    WebDavStore.revision.addListener(listener);
+    addTearDown(() => WebDavStore.revision.removeListener(listener));
+    await WebDavStore.saveConfig(config(password: ''));
+    expect(seen, isNotNull, reason: '收到通知时必须能读到新配置');
+    expect(seen!.host, 'example.com');
+    expect(seen!.port, 8443);
+  });
+
+  test('断开连接：通知到达时配置已经删除（不会闪回旧书架）', () async {
+    await WebDavStore.saveConfig(config(password: ''));
+    var configDuringNotify = true;
+    void listener() => configDuringNotify = WebDavStore.loadConfig() != null;
+    WebDavStore.revision.addListener(listener);
+    addTearDown(() => WebDavStore.revision.removeListener(listener));
+    await WebDavStore.clearConfig();
+    expect(configDuringNotify, isFalse);
   });
 
   group('置顶的书 + 听完列表', () {

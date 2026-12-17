@@ -1,8 +1,8 @@
 import 'dart:convert';
 
-import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_douban.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
 
 /// 一本书的元数据：书名、作者、简介、封面，以及文件夹名里带出来的演播和标签。
 class WebDavMeta {
@@ -92,7 +92,7 @@ class WebDavMetadata {
 
   /// 用户亲手匹配/保存过的。没存过返回 null。
   static WebDavMeta? load(String bookPath) {
-    final json = SPUtils.prefs?.getString(_key(bookPath));
+    final json = WebDavStore.readScopedRecord(_key(bookPath));
     if (json == null || json.isEmpty) return null;
     try {
       return WebDavMeta.fromJson(jsonDecode(json));
@@ -102,13 +102,13 @@ class WebDavMetadata {
   }
 
   static void save(String bookPath, WebDavMeta meta) {
-    SPUtils.prefs?.setString(_key(bookPath), jsonEncode(meta.toJson()));
+    WebDavStore.writeScopedRecord(_key(bookPath), jsonEncode(meta.toJson()));
   }
 
   static void clear(String bookPath) {
-    SPUtils.prefs?.remove(_key(bookPath));
+    WebDavStore.removeScopedRecord(_key(bookPath));
     // 清掉以后，下次打开这本书再自动找一遍。
-    SPUtils.prefs?.remove(_autoKey(bookPath));
+    WebDavStore.removeScopedRecord(_autoKey(bookPath));
   }
 
   // ------------------------------------------------------------ 自动匹配
@@ -117,9 +117,9 @@ class WebDavMetadata {
 
   /// 打开这本书时自动找过、没找着（豆瓣没有，或者书名作者对不上）。
   /// 记一笔，下次打开不再白搜；用户自己动手匹配不受影响。
-  static bool autoChecked(String bookPath) => SPUtils.prefs?.getBool(_autoKey(bookPath)) ?? false;
+  static bool autoChecked(String bookPath) => WebDavStore.readScopedFlag(_autoKey(bookPath));
 
-  static void markAutoChecked(String bookPath) => SPUtils.prefs?.setBool(_autoKey(bookPath), true);
+  static void markAutoChecked(String bookPath) => WebDavStore.writeScopedFlag(_autoKey(bookPath), true);
 
   /// 比较书名用的：只留字母和汉字数字，去掉空格和标点，不分大小写；
   /// 全角数字、罗马数字卷号（Ⅱ）换成普通数字。

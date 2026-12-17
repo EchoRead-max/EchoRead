@@ -5,7 +5,6 @@ import 'package:echoread/business/webdav/webdav_playback.dart';
 import 'package:echoread/business/webdav/webdav_skip.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
-import 'package:echoread/main.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 
@@ -215,7 +214,7 @@ class _PlayerSkipSheetState extends State<PlayerSkipSheet> {
                 alignment: Alignment.centerLeft,
                 child: TextButton.icon(
                   onPressed: () {
-                    unawaited(player.seek(Duration(seconds: seconds)));
+                    unawaited(PlayerUtils.seek(Duration(seconds: seconds)));
                     if (mounted) Navigator.of(context).pop();
                   },
                   icon: const Icon(Icons.fast_forward_rounded, size: 18),

@@ -80,7 +80,7 @@ class _PlayerBookmarkSheetState extends State<PlayerBookmarkSheet> {
       return;
     }
     await WebDavPlayback.seekTo(index, position: bookmark.positionSeconds);
-    if (!player.playing) unawaited(player.play());
+    if (!player.playing) unawaited(PlayerUtils.play());
     if (mounted) Navigator.of(context).pop();
   }
 

@@ -6,6 +6,7 @@ import 'package:echoread/business/events/play_position_event.dart';
 import 'package:echoread/business/events/play_status_event.dart';
 import 'package:echoread/business/player/player.dart';
 import 'package:echoread/business/utils/app_theme.dart';
+import 'package:echoread/business/utils/log_utils.dart';
 import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
@@ -390,10 +391,14 @@ class _CoverQueue {
     while (_running < _limit && _pending.isNotEmpty) {
       final task = _pending.removeAt(0);
       _running++;
-      task().whenComplete(() {
+      // 任务异常不能漏成未处理异步错误（会把整个队列卡住甚至冒到 Zone），
+      // 记日志后让位给下一个。
+      unawaited(task().catchError((Object e, StackTrace stack) {
+        LogUtils.loge('WEBDAV', 'cover task failed: $e');
+      }).whenComplete(() {
         _running--;
         _drain();
-      });
+      }));
     }
   }
 }
@@ -445,6 +450,10 @@ class _BookCoverState extends State<BookCover> {
   int _customRev = -1;
   bool _started = false;
 
+  /// 加载代次：同一行复用到另一本书时，旧书还在 await 的加载结果必须作废，
+  /// 否则晚到的旧封面会盖到新书上。
+  int _generation = 0;
+
   @override
   void initState() {
     super.initState();
@@ -465,15 +474,18 @@ class _BookCoverState extends State<BookCover> {
   void _start() {
     if (_started) return;
     _started = true;
+    final generation = ++_generation;
     _customRev = WebDavStore.customCoverVersionOf(widget.bookPath);
-    unawaited(_loadLocal());
+    unawaited(_loadLocal(generation));
   }
 
-  Future<void> _loadLocal() async {
+  bool _isCurrent(int generation) => mounted && generation == _generation;
+
+  Future<void> _loadLocal(int generation) async {
     // 用户亲手选的封面优先级最高（自定义封面是用户数据，不依赖服务器和刮削）。
     final customPath = await WebDavStore.loadCustomCover(widget.bookPath);
+    if (!_isCurrent(generation)) return;
     if (customPath != null) {
-      if (!mounted) return;
       setState(() => _file = File(customPath));
       return;
     }
@@ -481,28 +493,29 @@ class _BookCoverState extends State<BookCover> {
     if (saved == null) {
       // 还不知道这本书的目录里有没有图：限流后台查一次并记下来。
       _CoverQueue.run(() async {
-        if (!mounted) return;
+        if (!_isCurrent(generation)) return;
         final href = await _resolveHref();
-        if (href != null && mounted) await _loadHref(href);
+        if (href != null && _isCurrent(generation)) await _loadHref(href, generation);
       });
       return;
     }
-    await _loadHref(saved);
+    await _loadHref(saved, generation);
   }
 
-  Future<void> _loadHref(String href) async {
+  Future<void> _loadHref(String href, int generation) async {
     if (href == WebDavStore.noCover || _failed.contains(widget.bookPath)) return;
     final file = await WebDavCacheManager.cachedCoverFile(href);
-    if (!mounted) return;
+    if (!_isCurrent(generation)) return;
     if (file != null) {
       setState(() => _file = file);
       return;
     }
     final bookPath = widget.bookPath;
+    final config = widget.config;
     _CoverQueue.run(() async {
-      if (!mounted) return;
-      final saved = await _fetchCover(widget.config, href);
-      if (!mounted) return;
+      if (!_isCurrent(generation)) return;
+      final saved = await _fetchCover(config, href);
+      if (!_isCurrent(generation)) return;
       if (saved == null) {
         _failed.add(bookPath);
         return;
@@ -513,7 +526,9 @@ class _BookCoverState extends State<BookCover> {
 
   /// 取封面字节并落盘；失败返回 null。
   static Future<File?> _fetchCover(WebDavConfig? config, String href) {
-    final pending = _inflight[href];
+    // 同一相对路径在两家服务器上是两张不同的图：在途任务按书库隔离。
+    final key = config == null ? href : '${WebDavApi(config).scopeKey}|$href';
+    final pending = _inflight[key];
     if (pending != null) return pending;
     final future = () async {
       try {
@@ -522,10 +537,10 @@ class _BookCoverState extends State<BookCover> {
         if (bytes == null) return null;
         return await WebDavCacheManager.saveCoverBytes(href, bytes);
       } finally {
-        _inflight.remove(href);
+        _inflight.remove(key);
       }
     }();
-    _inflight[href] = future;
+    _inflight[key] = future;
     return future;
   }
 
@@ -833,11 +848,11 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
     }
     if (player.playing) {
       WebDavPlayback.noteUserPause();
-      player.pause();
+      unawaited(PlayerUtils.pause());
       return;
     }
     WebDavPlayback.noteUserPlay();
-    unawaited(player.play());
+    unawaited(PlayerUtils.play());
   }
 
   @override

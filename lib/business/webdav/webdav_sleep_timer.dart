@@ -1,6 +1,7 @@
 ﻿import 'dart:async';
 
 import 'package:echoread/business/utils/log_utils.dart';
+import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
@@ -120,7 +121,7 @@ class WebDavSleepTimer {
       _volumeBeforeFade ??= player.volume;
       final base = _volumeBeforeFade ?? 1.0;
       final factor = left.inSeconds / _fadeSeconds;
-      player.setVolume((base * factor).clamp(0.0, 1.0));
+      unawaited(PlayerUtils.setVolume((base * factor).clamp(0.0, 1.0)));
     }
   }
 
@@ -128,11 +129,7 @@ class WebDavSleepTimer {
     final v = _volumeBeforeFade;
     _volumeBeforeFade = null;
     if (v != null) {
-      try {
-        _player?.setVolume(v);
-      } catch (e) {
-        LogUtils.log('WEBDAV', 'restore volume failed: $e');
-      }
+      unawaited(PlayerUtils.setVolume(v));
     }
   }
 

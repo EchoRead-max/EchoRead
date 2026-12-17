@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
 import 'package:echoread/main.dart';
@@ -45,10 +46,10 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
       }
       if (player.playing) {
         WebDavPlayback.noteUserPause();
-        player.pause();
+        unawaited(PlayerUtils.pause());
       } else {
         WebDavPlayback.noteUserPlay();
-        player.play();
+        unawaited(PlayerUtils.play());
       }
       return;
     }
@@ -56,12 +57,12 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
     if (WebDavPlayback.isCurrentSource) {
       // WebDAV 的书：出错后的队列是空的，直接 seek 不起作用，交给它判断要不要重新载入。
       WebDavPlayback.seekTo(index).then((_) {
-        if (!player.playing) player.play();
+        if (!player.playing) unawaited(PlayerUtils.play());
       });
       return;
     }
-    player.seek(Duration.zero, index: index);
-    if (!player.playing) player.play();
+    unawaited(PlayerUtils.seek(Duration.zero, index: index));
+    if (!player.playing) unawaited(PlayerUtils.play());
   }
 
   @override
@@ -102,14 +103,17 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
                           controller: _scroll,
                           padding: const EdgeInsets.only(bottom: 16),
                           itemCount: sequence.length,
-                          itemBuilder: (context, index) => _buildRow(
-                            context,
-                            sequence[index].tag as MediaItem?,
-                            index: index,
-                            isCurrent: index == currentIndex,
-                            playing: playing,
-                            played: currentIndex >= 0 && index < currentIndex,
-                          ),
+                          itemBuilder: (context, index) {
+                            final tag = sequence[index].tag;
+                            return _buildRow(
+                              context,
+                              tag is MediaItem ? tag : null,
+                              index: index,
+                              isCurrent: index == currentIndex,
+                              playing: playing,
+                              played: currentIndex >= 0 && index < currentIndex,
+                            );
+                          },
                         );
                       },
                     );

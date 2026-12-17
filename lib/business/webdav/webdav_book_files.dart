@@ -100,10 +100,11 @@ class WebDavBookPlaylist {
 
 /// 生成一本书的播放列表。
 ///
-/// 书目录里直接有音频：就是这些音频，按名字排。
-/// 没有直接的音频、只有子文件夹（多碟、上下册、每章一个文件夹）：按文件夹名字的顺序
-/// 逐个展开，每个文件夹里先排直接放的音频、再进下一层文件夹，深度优先，全部连成
-/// 一张列表。
+/// 书目录里直接放的音频排在最前（按名字），然后按文件夹名字的顺序逐个展开
+/// 子文件夹，每个文件夹里先排直接放的音频、再进下一层文件夹，深度优先，全部
+/// 连成一张列表。根目录既有音频又有子文件夹（例如 `第001回.mp3` + `CD2/`）时
+/// 两边都要收，不能因为有根目录音频就把子文件夹整个丢掉——离线重建
+/// （[orderRelPaths]）就是这么排的，在线也要一致。
 ///
 /// [list] 负责列目录（调用方可以接缓存）；[maxFolders]/[maxDepth] 给展开规模封顶，
 /// 防止把一个其实是「分类」的大目录整个铺开。
@@ -122,17 +123,20 @@ Future<WebDavBookPlaylist> buildWebDavPlaylist({
   // 自己排一遍，不依赖列目录那头返回的先后。
   final direct = sortByName(audioFilesOf(topEntries, ios: ios));
   final folders = sortByName(topEntries.where((entry) => entry.isCollection));
-  if (direct.isNotEmpty || folders.isEmpty) {
+  final files = <WebDavEntry>[...direct];
+  final groups = <WebDavBookGroup>[
+    if (direct.isNotEmpty) WebDavBookGroup(title: '', startIndex: 0, count: direct.length),
+  ];
+  if (folders.isEmpty) {
     return WebDavBookPlaylist(
-      files: direct,
-      groups: [WebDavBookGroup(title: '', startIndex: 0, count: direct.length)],
+      files: files,
+      // 一本空书也保留一个空组：界面按组渲染，别让调用方处理 null。
+      groups: groups.isEmpty ? [const WebDavBookGroup(title: '', startIndex: 0, count: 0)] : groups,
     );
   }
 
   final walker = _Walker(list, ios, maxDepth, maxFolders, concurrency);
   final results = await walker.runAll(folders, (folder) => walker.walk(folder, 1));
-  final files = <WebDavEntry>[];
-  final groups = <WebDavBookGroup>[];
   for (final result in results) {
     if (result.files.isEmpty) continue;
     groups.add(WebDavBookGroup(title: result.title, startIndex: files.length, count: result.files.length));

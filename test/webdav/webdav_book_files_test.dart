@@ -42,7 +42,6 @@ void main() {
   test('书目录里直接有音频：只有这些音频，按名字排', () async {
     final top = [
       file('封面.jpg'),
-      dir('extras'),
       file('第10回.mp3'),
       file('第2回.mp3'),
       file('第1回.mp3'),
@@ -53,6 +52,31 @@ void main() {
     expect(playlist.isMultiFolder, false);
     expect(playlist.groups.single.title, '');
     expect(playlist.groups.single.count, 3);
+  });
+
+  test('根目录音频 + 子文件夹：两边都收，根目录在前（混合目录不漏集）', () async {
+    server['$book/CD2'] = [
+      file('第003回.mp3', 'CD2'),
+      file('第004回.mp3', 'CD2'),
+    ];
+    final top = [
+      file('第002回.mp3'),
+      dir('CD2'),
+      file('第001回.mp3'),
+      file('封面.jpg'),
+    ];
+    final playlist = await buildWebDavPlaylist(list: list, bookPath: book, topEntries: top, ios: true);
+    expect(relPaths(playlist), [
+      '第001回.mp3',
+      '第002回.mp3',
+      'CD2/第003回.mp3',
+      'CD2/第004回.mp3',
+    ]);
+    expect(playlist.groups.map((g) => '${g.title}:${g.startIndex}+${g.count}'), [':0+2', 'CD2:2+2']);
+    expect(playlist.isMultiFolder, isTrue);
+    expect(playlist.failedFolders, 0);
+    // 和离线重建同一套顺序：在线列表重新走一遍离线排序必须保持不变。
+    expect(orderRelPaths(relPaths(playlist)), relPaths(playlist));
   });
 
   test('多碟：按文件夹顺序连成一张列表，并记住每碟的范围', () async {

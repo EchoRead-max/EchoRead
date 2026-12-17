@@ -75,6 +75,23 @@ void main() {
     expect(WebDavHref.normalize('/a 100% 纯'), '/a 100% 纯', reason: '不是合法转义的 % 原样保留');
   });
 
+  test('getetag 解析到条目上（续传/缓存校验用）', () {
+    const body = '<?xml version="1.0" encoding="utf-8"?>'
+        '<D:multistatus xmlns:D="DAV:">'
+        '<D:response><D:href>/dav/%E4%B8%89%E4%BD%93/</D:href>'
+        '<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>'
+        '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+        '<D:response><D:href>/dav/%E4%B8%89%E4%BD%93/01.mp3</D:href>'
+        '<D:propstat><D:prop><D:resourcetype/><D:getcontentlength>123</D:getcontentlength>'
+        '<D:getetag>"abc123"</D:getetag></D:prop>'
+        '<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+        '</D:multistatus>';
+    final entries = WebDavApi.parseMultiStatus(body, requestPath: '/dav/三体', rootPath: '/dav');
+    expect(entries, hasLength(1));
+    expect(entries.single.etag, '"abc123"');
+    expect(entries.single.contentLength, 123);
+  });
+
   test('目录缓存按服务器隔离：同一路径在两台服务器（或换账号）下互不串', () {
     WebDavConfig conf(String host, String user) => WebDavConfig(
           scheme: WebDavConfig.schemeHttps,

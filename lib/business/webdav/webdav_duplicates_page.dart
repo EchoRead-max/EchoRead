@@ -1,8 +1,8 @@
 import 'dart:convert';
 
-import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/webdav/webdav_metadata.dart';
 import 'package:echoread/business/webdav/webdav_shelf_sections.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
@@ -28,9 +28,9 @@ class WebDavDuplicatesPage extends StatelessWidget {
     );
   }
 
-  /// 从书架扫描缓存读取全部书。
+  /// 从书架扫描缓存读取全部书。走 [WebDavStore]，和书架用同一套书库隔离键。
   static List<ShelfBook> _loadShelfBooks() {
-    final json = SPUtils.prefs?.getString('webdav_shelf');
+    final json = WebDavStore.loadShelf();
     if (json == null || json.isEmpty) return const [];
     try {
       final decoded = jsonDecode(json);

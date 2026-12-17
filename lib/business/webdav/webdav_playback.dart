@@ -5,6 +5,7 @@ import 'package:echoread/business/events/play_error_event.dart';
 import 'package:echoread/business/events/play_position_event.dart';
 import 'package:echoread/business/utils/app_lifecycle.dart';
 import 'package:echoread/business/utils/log_utils.dart';
+import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_book_files.dart' as book_files;
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
@@ -131,6 +132,12 @@ class WebDavPlayback {
 
   /// 最近一次确认过的播放位置（哪一集的第几秒）。出错恢复从这里接着播。
   static ({int index, double position})? _lastGood;
+
+  /// 自动缓存预取的当前播放下标：同一集只触发一次，切集时把窗口往前推。
+  static int? _prefetchIndex;
+
+  /// 整本书都已经在本地：这次会话不再为它排自动缓存任务。
+  static bool _bookFullyCached = false;
 
   /// 出错前用户是不是要听的（按了播放）。
   static bool _wantPlaying = false;
@@ -356,9 +363,9 @@ class WebDavPlayback {
     WebDavConfig config,
     String bookPath,
   ) async {
-    final progress = WebDavStore.loadProgress(bookPath);
     // 缓存按书库（服务器/账号）隔离，读写都带这份配置的 scope。
     final scopeKey = WebDavApi(config).scopeKey;
+    final progress = WebDavStore.loadProgress(bookPath, scopeKey: scopeKey);
     final dir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: scopeKey);
     final cached = dir == null ? const <WebDavEntry>[] : await WebDavCacheManager.loadCachedEntries(bookPath, scopeKey: scopeKey);
     final cacheTotal = dir == null ? null : (await WebDavCacheManager.cacheSummaryOf(bookPath, scopeKey: scopeKey))?.total;
@@ -396,7 +403,7 @@ class WebDavPlayback {
       final bookPath = last?['bookPath'];
       if (last == null || config == null || bookPath == null) return;
       final bookName = last['bookName'] ?? '';
-      final progress = WebDavStore.loadProgress(bookPath);
+      final progress = WebDavStore.loadProgress(bookPath, scopeKey: WebDavApi(config).scopeKey);
       final prepared = await prepareResume(config, bookPath);
       if (_generation != 0) return;
       if (prepared.files.isEmpty) return;
@@ -451,7 +458,7 @@ class WebDavPlayback {
       var index = startIndex;
       var position = seekSeconds < 0 ? 0.0 : seekSeconds;
       if (resume) {
-        saved = WebDavStore.loadProgress(bookPath);
+        saved = WebDavStore.loadProgress(bookPath, scopeKey: WebDavApi(config).scopeKey);
         final start = WebDavProgress.resolveStart(saved, audioFiles, bookPath, allowIndexFallback: !partialList);
         index = start.index;
         position = start.position;
@@ -561,6 +568,8 @@ class WebDavPlayback {
       if (generation != _generation) return WebDavPlayResult.superseded;
 
       _config = config;
+      // 容量淘汰时保护正在播放的这本书（按它自己的书库身份）。
+      WebDavCacheManager.notePlaying(bookPath, WebDavApi(config).scopeKey);
       _files = List<WebDavEntry>.unmodifiable(audioFiles);
       _partial = partialList;
       _wantPlaying = autoPlay;
@@ -585,18 +594,31 @@ class WebDavPlayback {
         // 不变式：只有完整清单才允许自动缓存。部分列表（离线兜底子集、目录
         // 截断）缺哪些集是未知的，自动缓存会把缺角清单记成「整本已缓存」，
         // 之后离线恢复就会拿它当完整书。截断/离线的书让用户手动按需缓存。
-        // 正在听的这本书插到下载队首，从当前这集往后先下。
-        WebDavCacheManager.downloadBook(
-          config: config,
-          bookPath: bookPath,
-          bookName: bookName,
-          files: audioFiles,
-          priorityStartIndex: index,
-          priority: true,
-        );
+        // 自动缓存只预取当前集之后的几集：当前集正在流式播放，不重复下载。
+        final allCached = audioFiles.every((entry) => cached.containsKey(entry.relPathUnder(bookPath)));
+        _bookFullyCached = allCached;
+        _prefetchIndex = index;
+        if (!allCached) {
+          WebDavCacheManager.downloadBook(
+            config: config,
+            bookPath: bookPath,
+            bookName: bookName,
+            files: audioFiles,
+            priorityStartIndex: index,
+            priority: true,
+            autoAhead: WebDavCacheManager.autoCacheAhead,
+            knownCached: cached,
+          );
+        }
+      } else {
+        _bookFullyCached = false;
+        _prefetchIndex = index;
       }
       // 换了书，之前听完的那些可以清缓存了（它们已经不在播放器里）。
-      unawaited(WebDavCacheManager.cleanupFinishedIfEnabled(exceptBookPath: bookPath));
+      unawaited(WebDavCacheManager.cleanupFinishedIfEnabled(
+        exceptBookPath: bookPath,
+        exceptScopeKey: WebDavApi(config).scopeKey,
+      ));
       return WebDavPlayResult.ok;
     } catch (e) {
       LogUtils.loge('WEBDAV', 'load $bookPath failed: $e');
@@ -623,7 +645,7 @@ class WebDavPlayback {
   static Future<void> seekTo(int index, {double position = 0}) async {
     final target = Duration(milliseconds: (position * 1000).round());
     if (!isCurrentSource || _loading || player.processingState != ProcessingState.idle) {
-      await player.seek(target, index: index);
+      await PlayerUtils.seek(target, index: index);
       return;
     }
     _pausedAt = null;
@@ -704,7 +726,9 @@ class WebDavPlayback {
       }
       // 先排队清除（等链上既有写盘完成后删除），紧接着落零进度：
       // 界面马上显示「第 1 集 0 秒」，而不是等下一个进度节拍。
-      WebDavStore.clearProgress(bookPath);
+      final config = _config;
+      final scopeKey = config == null ? null : WebDavApi(config).scopeKey;
+      WebDavStore.clearProgress(bookPath, scopeKey: scopeKey);
       final first = _files.isNotEmpty ? _files[0] : null;
       WebDavStore.saveProgress(WebDavProgress(
         bookPath: bookPath,
@@ -716,7 +740,7 @@ class WebDavPlayback {
         fileCount: _files.length,
         partialList: _partial,
         updatedAt: DateTime.now().toIso8601String(),
-      ));
+      ), scopeKey: scopeKey);
       return;
     }
     WebDavStore.clearProgress(bookPath);
@@ -888,13 +912,31 @@ class WebDavPlayback {
     return '';
   }
 
+  /// 跳过片头片尾设置的缓存：positionStream 每秒一个节拍，不能每秒都去读
+  /// SharedPreferences + 解一次 JSON（锁屏听书时纯耗电）。按「书库 + 书」缓存，
+  /// 用户在面板里改过设置（revision 变化）立刻失效。
+  static String? _skipCacheKey;
+  static int _skipCacheRevision = -1;
+  static WebDavSkipSettings? _skipCacheValue;
+
+  static WebDavSkipSettings? _skipSettingsFor(String bookKey) {
+    final cacheKey = '${WebDavStore.currentScopeKey}|$bookKey';
+    if (_skipCacheKey == cacheKey && _skipCacheRevision == WebDavStore.skipSettingsRevision) {
+      return _skipCacheValue;
+    }
+    _skipCacheKey = cacheKey;
+    _skipCacheRevision = WebDavStore.skipSettingsRevision;
+    _skipCacheValue = WebDavStore.loadSkip(bookKey);
+    return _skipCacheValue;
+  }
+
   /// positionStream 每个节拍都会进来：按这本书的设置自动跳过片头、片尾切下一集。
   /// 只在真的在播时生效；同一集各只跳一次。
   static void maybeAutoSkip(Map<String, dynamic> extras, Duration position) {
     if (!player.playing) return;
     final bookKey = skipBookKey(extras);
     if (bookKey == null) return;
-    final settings = WebDavStore.loadSkip(bookKey);
+    final settings = _skipSettingsFor(bookKey);
     if (settings == null) return;
     final key = '$bookKey#${_skipItemKey(extras)}';
     final duration = player.duration;
@@ -903,7 +945,7 @@ class WebDavPlayback {
     if (introMs != null && _skipIntroDone != key) {
       _skipIntroDone = key;
       LogUtils.log('WEBDAV', 'skip intro ${settings.introSeconds}s');
-      unawaited(player.seek(Duration(milliseconds: introMs)));
+      unawaited(PlayerUtils.seek(Duration(milliseconds: introMs)));
       return;
     }
 
@@ -920,7 +962,28 @@ class WebDavPlayback {
     if (index == null || !player.hasNext) return;
     _skipOutroDone = key;
     LogUtils.log('WEBDAV', 'skip outro ${settings.outroSeconds}s -> next');
-    unawaited(player.seek(Duration.zero, index: index + 1));
+    unawaited(PlayerUtils.seek(Duration.zero, index: index + 1));
+  }
+
+  /// 播放推进到新的一集：把自动缓存窗口往前推（只预取接下来几集）。
+  ///
+  /// 在 position tick 里调用，每秒一次；按当前下标去重，只有切集/拖动进度才真正
+  /// 触发。锁屏后台也照常工作。
+  static void _maybePrefetch(Map<String, dynamic> extras, String bookPath, int fileIndex) {
+    if (_partial || _bookFullyCached) return;
+    final config = _config;
+    if (config == null || _files.isEmpty) return;
+    if (_prefetchIndex == fileIndex) return;
+    _prefetchIndex = fileIndex;
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: bookPath,
+      bookName: extras['webdavBookName'] as String? ?? '',
+      files: _files,
+      priorityStartIndex: fileIndex,
+      priority: true,
+      autoAhead: WebDavCacheManager.autoCacheAhead,
+    );
   }
 
   // ---------------------------------------------------------------- 进度
@@ -935,6 +998,8 @@ class WebDavPlayback {
     final fileIndex = _asInt(extras['webdavFileIndex']);
     final positionSeconds = position.inMilliseconds / 1000.0;
     final now = DateTime.now();
+    // 播放推进到新的一集：把自动缓存窗口往前推。
+    _maybePrefetch(extras, bookPath, fileIndex);
     final hold = _holdPersistUntil;
     if (!_loading && (hold == null || now.isAfter(hold))) {
       _lastGood = (index: fileIndex, position: positionSeconds);
@@ -1010,7 +1075,7 @@ class WebDavPlayback {
         _interruptedWhilePlaying = false;
         if (shouldResume && isCurrentSource) {
           LogUtils.log('WEBDAV', 'interruption ended, resume playback');
-          unawaited(player.play());
+          unawaited(PlayerUtils.play());
         }
       });
     }));
@@ -1072,7 +1137,7 @@ class WebDavPlayback {
           ],
         ),
       );
-      if (resume == true) unawaited(player.play());
+      if (resume == true) unawaited(PlayerUtils.play());
     } finally {
       _btDialogShowing = false;
       _pausedByRouteLossAt = null;
@@ -1108,7 +1173,7 @@ class WebDavPlayback {
       final target = player.position - const Duration(seconds: WebDavPrefs.rewindSeconds);
       if (target > Duration.zero) {
         LogUtils.log('WEBDAV', 'rewind ${WebDavPrefs.rewindSeconds}s after a ${pausedFor.inSeconds}s pause');
-        unawaited(player.seek(target));
+        unawaited(PlayerUtils.seek(target));
       }
     } else if (state.processingState == ProcessingState.ready) {
       // 真正的暂停（加载、缓冲不算）：把没落盘的进度补上，并记下暂停时刻。
@@ -1153,6 +1218,7 @@ class WebDavPlayback {
     _lastSavedAt = now;
     _lastSavedKey = '$bookPath#$index';
     _dirty = false;
+    final config = _config;
     WebDavStore.saveProgress(WebDavProgress(
       bookPath: bookPath,
       fileIndex: index,
@@ -1163,7 +1229,7 @@ class WebDavPlayback {
       fileCount: _asInt(extras['webdavFileCount']),
       partialList: extras['webdavPartial'] == true,
       updatedAt: now.toIso8601String(),
-    ));
+    ), scopeKey: config == null ? null : WebDavApi(config).scopeKey);
   }
 
   static int _asInt(Object? value) => value is num ? value.toInt() : 0;

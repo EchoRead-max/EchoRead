@@ -30,7 +30,10 @@ class _WebDavSettingsSleepPageState extends State<WebDavSettingsSleepPage> {
 
   static TimeOfDay _parseHHmm(String text) {
     final parts = text.split(':');
-    return TimeOfDay(hour: int.tryParse(parts.isNotEmpty ? parts[0] : '') ?? 22, minute: int.tryParse(parts.length > 1 ? parts[1] : '') ?? 0);
+    final hour = int.tryParse(parts.isNotEmpty ? parts[0] : '') ?? 22;
+    final minute = int.tryParse(parts.length > 1 ? parts[1] : '') ?? 0;
+    // 存储被写坏时别把非法时间塞给 TimeOfDay（它会在调试模式下直接断言）。
+    return TimeOfDay(hour: hour.clamp(0, 23), minute: minute.clamp(0, 59));
   }
 
   static String _formatHHmm(TimeOfDay time) =>

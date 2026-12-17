@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:echoread/business/utils/log_utils.dart';
-import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart';
 
@@ -51,7 +51,7 @@ class PlayHistoryEntry {
       title: (json['t'] ?? '').toString(),
       filePath: (json['f'] ?? '').toString(),
       at: DateTime.fromMillisecondsSinceEpoch(at is int ? at : 0),
-      positionSeconds: (json['pos'] as num?)?.toDouble() ?? 0,
+      positionSeconds: json['pos'] is num ? (json['pos'] as num).toDouble() : 0,
     );
   }
 
@@ -111,6 +111,18 @@ class WebDavListenLog {
   static List<PlayHistoryEntry>? _history;
   static Map<String, ListenDay>? _days;
   static Map<String, ListenBook>? _books;
+
+  /// 三份缓存属于哪个书库。配置一换（换服务器/账号），缓存整体作废重新读。
+  static String _scope = '\u0000';
+
+  static void _syncScope() {
+    final scope = WebDavStore.currentScopeKey;
+    if (scope == _scope) return;
+    _scope = scope;
+    _history = null;
+    _days = null;
+    _books = null;
+  }
 
   // ------------------------------------------------------------ 播放历史
 
@@ -382,6 +394,8 @@ class WebDavListenLog {
   static List<int> years() {
     final set = <int>{};
     for (final key in _loadDays().keys) {
+      // 存储被写坏时可能混进短键，截断前先看长度，别让统计页整页崩掉。
+      if (key.length < 4) continue;
       final year = int.tryParse(key.substring(0, 4));
       if (year != null) set.add(year);
     }
@@ -399,9 +413,10 @@ class WebDavListenLog {
   // ------------------------------------------------------------ 存取
 
   static List<PlayHistoryEntry> _loadHistory() {
+    _syncScope();
     final cached = _history;
     if (cached != null) return cached;
-    final raw = SPUtils.prefs?.getString(_keyHistory);
+    final raw = WebDavStore.readScopedRecord(_keyHistory);
     final list = <PlayHistoryEntry>[];
     if (raw != null && raw.isNotEmpty) {
       try {
@@ -417,22 +432,28 @@ class WebDavListenLog {
   }
 
   static void _saveHistory(List<PlayHistoryEntry> list) {
+    _syncScope();
     _history = list;
-    SPUtils.prefs?.setString(_keyHistory, jsonEncode([for (final e in list) e.toJson()]));
+    WebDavStore.writeScopedRecord(_keyHistory, jsonEncode([for (final e in list) e.toJson()]));
     _bump();
   }
 
   static Map<String, ListenDay> _loadDays() {
+    _syncScope();
     final cached = _days;
     if (cached != null) return cached;
     final map = <String, ListenDay>{};
-    final raw = SPUtils.prefs?.getString(_keyDays);
+    final raw = WebDavStore.readScopedRecord(_keyDays);
     if (raw != null && raw.isNotEmpty) {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map) {
           decoded.forEach((key, value) {
             if (key is! String || value is! Map) return;
+            // 日期键必须是规范日期：统计页会直接 DateTime.parse，坏键会让整页崩。
+            // DateTime.parse 会把 2026-13-40 这种越界值规范化，所以再比一次回写结果。
+            final parsed = DateTime.tryParse(key);
+            if (parsed == null || dayKey(parsed) != key) return;
             final books = <String, int>{};
             final rawBooks = value['b'];
             if (rawBooks is Map) {
@@ -440,7 +461,8 @@ class WebDavListenLog {
                 if (bookPath is String && seconds is num) books[bookPath] = seconds.toInt();
               });
             }
-            map[key] = ListenDay(total: (value['t'] as num?)?.toInt() ?? 0, books: books);
+            final total = value['t'];
+            map[key] = ListenDay(total: total is num ? total.toInt() : 0, books: books);
           });
         }
       } catch (e) {
@@ -451,17 +473,22 @@ class WebDavListenLog {
   }
 
   static Map<String, ListenBook> _loadBooks() {
+    _syncScope();
     final cached = _books;
     if (cached != null) return cached;
     final map = <String, ListenBook>{};
-    final raw = SPUtils.prefs?.getString(_keyBooks);
+    final raw = WebDavStore.readScopedRecord(_keyBooks);
     if (raw != null && raw.isNotEmpty) {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map) {
           decoded.forEach((bookPath, value) {
             if (bookPath is! String || value is! Map) return;
-            map[bookPath] = ListenBook(name: (value['n'] ?? '').toString(), seconds: (value['s'] as num?)?.toInt() ?? 0);
+            final seconds = value['s'];
+            map[bookPath] = ListenBook(
+              name: (value['n'] ?? '').toString(),
+              seconds: seconds is num ? seconds.toInt() : 0,
+            );
           });
         }
       } catch (e) {
@@ -472,14 +499,14 @@ class WebDavListenLog {
   }
 
   static void _persistListen() {
-    SPUtils.prefs?.setString(
+    WebDavStore.writeScopedRecord(
       _keyDays,
       jsonEncode({
         for (final e in _loadDays().entries)
           e.key: {'t': e.value.total, 'b': e.value.books},
       }),
     );
-    SPUtils.prefs?.setString(
+    WebDavStore.writeScopedRecord(
       _keyBooks,
       jsonEncode({
         for (final e in _loadBooks().entries) e.key: {'n': e.value.name, 's': e.value.seconds},

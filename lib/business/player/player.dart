@@ -81,31 +81,31 @@ class _PlayerState extends State<Player> {
     }
     if (player.playing) {
       WebDavPlayback.noteUserPause();
-      player.pause();
+      unawaited(PlayerUtils.pause());
       return;
     }
     WebDavPlayback.noteUserPlay();
-    unawaited(player.play());
+    unawaited(PlayerUtils.play());
   }
 
   void _onSeek(Duration target) {
-    unawaited(player.seek(target));
+    unawaited(PlayerUtils.seek(target));
   }
 
   void _rewind15() {
     final target = player.position - const Duration(seconds: 15);
-    unawaited(player.seek(target < Duration.zero ? Duration.zero : target));
+    unawaited(PlayerUtils.seek(target < Duration.zero ? Duration.zero : target));
   }
 
   void _forward15() {
     final duration = player.duration;
     final target = player.position + const Duration(seconds: 15);
-    unawaited(player.seek(duration != null && target > duration ? duration : target));
+    unawaited(PlayerUtils.seek(duration != null && target > duration ? duration : target));
   }
 
   void _toggleLoopMode() {
     final next = _loopModes[(_loopModes.indexOf(_loopMode) + 1) % _loopModes.length];
-    unawaited(player.setLoopMode(next));
+    unawaited(PlayerUtils.setLoopMode(next));
     setState(() => _loopMode = next);
   }
 
@@ -121,7 +121,7 @@ class _PlayerState extends State<Player> {
           builder: (sheetContext, setSheetState) {
             void apply(double v) {
               value = v;
-              unawaited(player.setSpeed(v));
+              unawaited(PlayerUtils.setSpeed(v));
               setSheetState(() {});
             }
 
@@ -206,15 +206,15 @@ class _PlayerState extends State<Player> {
     final now = WebDavPlayback.nowPlaying();
     if (now == null) {
       if (delta < 0) {
-        await player.seekToPrevious();
+        await PlayerUtils.previous();
       } else {
-        await player.seekToNext();
+        await PlayerUtils.next();
       }
       return;
     }
     final target = (now.fileIndex + delta).clamp(0, now.fileCount - 1);
     await WebDavPlayback.seekTo(target);
-    if (!player.playing) unawaited(player.play());
+    if (!player.playing) unawaited(PlayerUtils.play());
   }
 
   void _openQueue() {

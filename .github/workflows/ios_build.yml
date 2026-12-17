@@ -9,9 +9,9 @@ on:
 
 jobs:
   android:
-    # Android 构建独立跑在 Linux 上（便宜且不拖慢 iOS）；挂了不阻塞 iOS 出包。
+    # Android 构建独立跑在 Linux 上（便宜且不拖慢 iOS）；但它失败时工作流必须
+    # 整体失败——测试/静态分析挂了不能还显示「构建成功」。
     runs-on: ubuntu-latest
-    continue-on-error: true
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

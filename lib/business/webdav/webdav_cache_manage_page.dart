@@ -4,6 +4,7 @@ import 'package:echoread/business/utils/dialog_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
+import 'package:echoread/business/webdav/webdav_prefs.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
 import 'package:echoread/main.dart';
 import 'package:easy_localization/easy_localization.dart';
@@ -305,9 +306,73 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
               ],
             ),
           ),
+          const SizedBox(height: 6),
+          Container(height: 1, color: AppUi.divider(context)),
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: InkWell(
+              onTap: _pickCacheLimit,
+              child: Row(
+                children: [
+                  Icon(Icons.pie_chart_outline_rounded, size: 16, color: AppUi.textSecondary(context)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'webdav.cache_limit'.tr(),
+                      style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(context)),
+                    ),
+                  ),
+                  Text(
+                    _cacheLimitLabel(),
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(Icons.chevron_right_rounded, size: 18, color: AppUi.textTertiary(context)),
+                ],
+              ),
+            ),
+          ),
         ],
       ),
     );
+  }
+
+  String _cacheLimitLabel() {
+    final mb = WebDavPrefs.cacheLimitMb;
+    return mb <= 0 ? 'webdav.cache_limit_unlimited'.tr() : AppUi.formatBytes(mb * 1024 * 1024);
+  }
+
+  Future<void> _pickCacheLimit() async {
+    const options = <int>[0, 1024, 2048, 5120, 10240];
+    final current = WebDavPrefs.cacheLimitMb;
+    final selected = await showAppSheet<int>(
+      context,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AppSheetHeader('webdav.cache_limit'.tr(), subtitle: 'webdav.cache_limit_sub'.tr()),
+            for (final mb in options)
+              ListTile(
+                title: Text(
+                  mb <= 0 ? 'webdav.cache_limit_unlimited'.tr() : AppUi.formatBytes(mb * 1024 * 1024),
+                  style: TextStyle(fontSize: 14.5, color: AppUi.textPrimary(sheetContext)),
+                ),
+                trailing: current == mb ? Icon(Icons.check_rounded, color: Theme.of(sheetContext).colorScheme.primary) : null,
+                onTap: () => Navigator.of(sheetContext).pop(mb),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (selected == null || !mounted) return;
+    WebDavPrefs.setCacheLimitMb(selected);
+    setState(() {});
+    // 选完立刻淘汰超出的部分，用户马上能看到效果。
+    await WebDavCacheManager.enforceCacheLimit();
+    if (!mounted) return;
+    unawaited(_load());
   }
 
   Widget _buildDownloadRow(BuildContext context, WebDavDownloadProgress item) {

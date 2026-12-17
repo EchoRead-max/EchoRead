@@ -4,6 +4,7 @@ import 'dart:math' as math;
 
 import 'package:echoread/business/utils/app_lifecycle.dart';
 import 'package:echoread/business/utils/log_utils.dart';
+import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
@@ -102,6 +103,9 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
   /// 期间用户改点别的书，旧的那次完成后作废（不吞新点击、不发旧 toast）。
   int _continuingToken = 0;
 
+  /// 书架扫描的代次：换服务器/重新扫描后，上一轮还在飞的请求不能把旧书塞进新书库。
+  int _scanGeneration = 0;
+
   // 行数据缓存：build 里不重复读 SharedPreferences + 解析 JSON。
   final Map<String, WebDavProgress?> _progressCache = {};
   final Map<String, WebDavMeta?> _metaCache = {};
@@ -111,6 +115,9 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
   final Set<String> _cacheComplete = {};
   Map<String, String>? _lastPlaying;
   WebDavProgress? _lastProgress;
+
+  /// 播放器当前是否在播：前后台切换回来时据此恢复 5 秒刷新节拍。
+  bool _playing = false;
 
   @override
   void initState() {
@@ -123,6 +130,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     unawaited(_refreshCacheCounts());
     unawaited(_scanBooks());
     _syncPlayingTicker(player.playing);
+    AppLifecycle.notifier.addListener(_onAppLifecycleChanged);
     _statusSub = eventBus.on<PlayStatusEvent>().listen((event) {
       final playing = event.state == PlayButtonState.playing;
       _syncPlayingTicker(playing);
@@ -143,20 +151,29 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     _statusSub?.cancel();
     _cacheSub?.cancel();
     _playingTicker?.cancel();
+    AppLifecycle.notifier.removeListener(_onAppLifecycleChanged);
     super.dispose();
   }
 
   // ---------------------------------------------------------- 行数据刷新
 
   /// 播放中每 5 秒、以及每次回到这一页时刷新进度/封面。两秒内不重复刷新。
-  /// 锁屏/切走后界面看不到：后台别再叫醒自己刷新，回来（resumed）时下一拍自动恢复。
+  /// 锁屏/切走后界面看不到：定时器要真正停掉（不是回调里判断一下就让它空转），
+  /// 回来（resumed）时立刻补一次刷新再恢复节拍。
   void _syncPlayingTicker(bool playing) {
-    if (playing) {
+    _playing = playing;
+    if (playing && !AppLifecycle.backgrounded) {
       _playingTicker ??= Timer.periodic(const Duration(seconds: 5), (_) => _refreshSoon());
     } else {
       _playingTicker?.cancel();
       _playingTicker = null;
     }
+  }
+
+  void _onAppLifecycleChanged() {
+    if (!mounted) return;
+    _syncPlayingTicker(_playing);
+    if (!AppLifecycle.backgrounded) _refreshSoon();
   }
 
   void _refreshSoon() {
@@ -172,9 +189,14 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     _progressCache
       ..clear()
       ..addAll({for (final book in _books) book.path: WebDavStore.loadProgress(book.path)});
-    _metaCache
-      ..clear()
-      ..addAll({for (final book in _books) book.path: WebDavMetadata.display(book.path, book.name)});
+    // 元数据很少变：只给新书补一次。播放中每 5 秒重建整张表的话，几百本书
+    // 就是每 5 秒几百次 SharedPreferences 读取 + JSON 解析，纯浪费。
+    // 详情页可能改元数据，_push 返回时会清掉重读。
+    for (final book in _books) {
+      _metaCache.putIfAbsent(book.path, () => WebDavMetadata.display(book.path, book.name));
+    }
+    final paths = {for (final book in _books) book.path};
+    _metaCache.removeWhere((path, _) => !paths.contains(path));
     final last = WebDavStore.loadLastPlaying();
     final bookPath = last?['bookPath'];
     _lastPlaying = last;
@@ -233,7 +255,10 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
 
   Future<void> _scanBooks({bool force = false}) async {
     final config = _config;
-    if (config == null || _loading) return;
+    if (config == null) return;
+    // 每次扫描一个代次：换服务器/下拉刷新后，上一轮还在飞的请求不能把旧书塞进
+    // 新书库，更不能用新书库的键把旧服务器的书架存下来。
+    final generation = ++_scanGeneration;
     setState(() {
       _loading = true;
       _error = null;
@@ -243,8 +268,8 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     try {
       final api = WebDavApi(config);
       final root = await WebDavDirCache.list(api, '/', force: force);
+      if (!mounted || generation != _scanGeneration) return;
       final topDirs = root.where((entry) => entry.isCollection).toList(growable: false);
-      if (!mounted) return;
       setState(() => _scanTotal = topDirs.length);
       final books = <ShelfBook>[];
       final kinds = <String, String>{};
@@ -257,10 +282,12 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         var next = 0;
         Future<void> worker() async {
           while (true) {
+            if (generation != _scanGeneration) return;
             final index = next++;
             if (index >= topDirs.length) break;
             final top = topDirs[index];
             final resolved = await _resolveTop(api, top, force: force);
+            if (generation != _scanGeneration) return;
             books.addAll(resolved.$1);
             kinds[top.hrefPath] = resolved.$2;
             if (mounted) setState(() => _scanDone++);
@@ -269,8 +296,8 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
 
         await Future.wait([for (var i = 0; i < _scanConcurrency; i++) worker()]);
       }
+      if (!mounted || generation != _scanGeneration) return;
       books.sort(_compareBooks);
-      if (!mounted) return;
       setState(() {
         _books = books;
         _topKinds
@@ -288,7 +315,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         'books': books.map((book) => book.toJson()).toList(),
       }));
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || generation != _scanGeneration) return;
       setState(() {
         _loading = false;
         _stale = _restoredFromDisk && _books.isNotEmpty;
@@ -389,6 +416,8 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
 
   Future<void> _push(Widget page) async {
     await Get.to<void>(() => page);
+    // 详情页里可能改了元数据/封面，回来重读一次（行缓存里只补新书）。
+    _metaCache.clear();
     _refreshRowCaches();
     unawaited(_refreshCacheCounts());
   }
@@ -415,9 +444,15 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     }
     if (previousScope != WebDavApi(_config!).scopeKey) {
       // 服务器、根路径或账号变了：目录缓存和旧书架都不能用了。
+      // 收藏、进度、元数据都是按书库隔离的，内存里的旧值也要一起作废。
       WebDavDirCache.clear();
       _topKinds.clear();
       _folderPath = '/';
+      _favorites = WebDavStore.loadFavorites();
+      _progressCache.clear();
+      _metaCache.clear();
+      _lastPlaying = null;
+      _lastProgress = null;
       setState(() {
         _books = const [];
         _stale = false;
@@ -451,10 +486,10 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         if (player.processingState == ProcessingState.completed) {
           await WebDavPlayback.replayFromStart();
         } else {
-          if (WebDavStore.loadProgress(bookPath)?.isFinished == true) {
+          if (WebDavStore.loadProgress(bookPath, scopeKey: WebDavApi(config).scopeKey)?.isFinished == true) {
             await WebDavPlayback.seekTo(0);
           }
-          unawaited(player.play());
+          unawaited(PlayerUtils.play());
         }
         if (!mounted || token != _continuingToken) return;
         await _push(const Player());

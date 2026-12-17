@@ -13,10 +13,17 @@ class AppLifecycle {
   /// 当前是否在后台。 [_MyAppState] 在生命周期回调里更新它。
   static bool backgrounded = false;
 
+  /// 前后台切换通知：界面类的定时器要据此真正停掉/恢复，而不是只在回调里
+  /// 判断一下就继续空转（`Timer.periodic` 在后台仍然每 5 秒唤醒一次 isolate）。
+  static final ValueNotifier<bool> notifier = ValueNotifier<bool>(false);
+
   /// 从生命周期状态更新标记。
   static void update(AppLifecycleState state) {
-    backgrounded = state == AppLifecycleState.paused ||
+    final next = state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached;
+    if (next == backgrounded) return;
+    backgrounded = next;
+    notifier.value = next;
   }
 }

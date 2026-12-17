@@ -72,10 +72,23 @@ class WebDavNetwork {
 
   static bool get isCellular => status.value == WebDavNetworkType.cellular;
 
-  /// 现在允许自动缓存吗：「仅 Wi-Fi」没开就放行；开了则按白名单——只有确定在
-  /// Wi-Fi 下才允许，判断不了的（other/unknown/VPN）和流量网络一律不自动下载。
-  static bool allowsAutoDownload() =>
-      !isOffline && (!WebDavPrefs.wifiOnly || status.value == WebDavNetworkType.wifi);
+  /// 现在允许自动缓存吗：「仅 Wi-Fi」没开时，移动网络/其它（VPN 等）也放行；
+  /// 开了则只有确定在 Wi-Fi 下才允许。
+  ///
+  /// 离线和「还没判断出来」一律不自动下载：unknown 状态下贸然开传，可能把整本
+  /// 书跑在计费流量上。等网络检测出明确结果后，队列里的任务会自己继续。
+  static bool allowsAutoDownload() {
+    switch (status.value) {
+      case WebDavNetworkType.wifi:
+        return true;
+      case WebDavNetworkType.cellular:
+      case WebDavNetworkType.other:
+        return !WebDavPrefs.wifiOnly;
+      case WebDavNetworkType.offline:
+      case WebDavNetworkType.unknown:
+        return false;
+    }
+  }
 
   /// 测试用：停掉监听，回到初始状态。
   @visibleForTesting

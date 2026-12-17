@@ -6,6 +6,7 @@ import 'package:echoread/business/events/play_position_event.dart';
 import 'package:echoread/business/events/play_status_event.dart';
 import 'package:echoread/business/player/player.dart';
 import 'package:echoread/business/utils/dialog_utils.dart';
+import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_audio_info.dart';
@@ -154,7 +155,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   }
 
   void _reloadProgress() {
-    _progress.value = WebDavStore.loadProgress(widget.bookPath);
+    _progress.value = WebDavStore.loadProgress(widget.bookPath, scopeKey: _scopeKey);
   }
 
   // ---------------------------------------------------------------- 加载
@@ -228,7 +229,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     final multi = groups.length > 1 || groups.any((group) => group.title.isNotEmpty);
     final rows = <({String title, int index})>[];
     for (final group in groups) {
-      if (multi) rows.add((title: group.title, index: -1));
+      // 根目录直接放的音频没有文件夹名：多碟书里它排在最前，但不该出现空标题行。
+      if (multi && group.title.isNotEmpty) rows.add((title: group.title, index: -1));
       for (var i = 0; i < group.count; i++) {
         rows.add((title: '', index: group.startIndex + i));
       }
@@ -261,7 +263,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
         now.fileCount == files.length &&
         player.processingState != ProcessingState.idle) {
       await WebDavPlayback.seekTo(index);
-      await player.play();
+      await PlayerUtils.play();
       _syncPlayingIndex();
       return true;
     }
@@ -308,7 +310,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   Future<void> _onMainAction() async {
     final state = _playState.value;
     if (state == PlayButtonState.loading) return;
-    final finished = WebDavStore.loadProgress(widget.bookPath)?.isFinished == true;
+    final finished = WebDavStore.loadProgress(widget.bookPath, scopeKey: _scopeKey)?.isFinished == true;
     var started = false;
     if (_isThisBookLoaded) {
       if (state == PlayButtonState.playing) {
@@ -319,7 +321,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
         // 播放器停在末尾（completed）时 play() 也是空操作，同样走重新开始。
         started = await _play(fromStart: true);
       } else {
-        unawaited(player.play());
+        unawaited(PlayerUtils.play());
         started = true;
       }
     } else {

@@ -64,7 +64,7 @@ class WebDavHistoryPage extends StatelessWidget {
     }
     var index = files.indexWhere((file) => file.relPathUnder(entry.bookPath) == entry.filePath);
     if (index < 0) index = 0;
-    final progress = WebDavStore.loadProgress(entry.bookPath);
+    final progress = WebDavStore.loadProgress(entry.bookPath, scopeKey: WebDavApi(config).scopeKey);
     final resume = progress != null &&
         !progress.isFinished &&
         progress.filePath == entry.filePath &&

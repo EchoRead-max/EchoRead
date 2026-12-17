@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -29,10 +30,132 @@ class WebDavStore {
   /// 没勾「记住密码」时密码不落盘，但流媒体每次请求都要用它，所以本次运行期留在内存里。
   static String _sessionPassword = '';
 
+  // ------------------------------------------------------------ 书库身份
+
+  /// 当前配置的书库隔离键（服务器/端口/根路径/账号，见 [WebDavApi.scopeKeyOf]）。
+  /// 没有配置时为 `''`，对应旧版本没有隔离的数据。
+  ///
+  /// 按配置原文缓存：配置一换（保存/断开/迁移），下次访问自动失效。
+  static String _scopeRaw = '\u0000';
+  static String _scopeValue = '';
+
+  static String get currentScopeKey {
+    final raw = SPUtils.prefs?.getString(_keyConfig) ?? '';
+    if (raw == _scopeRaw) return _scopeValue;
+    _scopeRaw = raw;
+    _scopeValue = '';
+    if (raw.isEmpty) return '';
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        final config = WebDavConfig.fromJson(Map<String, dynamic>.from(decoded));
+        if (config.host.trim().isNotEmpty) {
+          _scopeValue = WebDavApi.scopeKeyOf(config);
+        }
+      }
+    } catch (_) {
+      _scopeValue = '';
+    }
+    return _scopeValue;
+  }
+
+  /// 按书库隔离的键：`prefix + scope + '_' + key`。没有配置时保持旧键名。
+  static String _scopedKey(String prefix, String key, [String? scope]) {
+    final resolved = scope ?? currentScopeKey;
+    return resolved.isEmpty ? '$prefix$key' : '$prefix${resolved}_$key';
+  }
+
+  /// 单条记录的键（书架、收藏、最近播放……）。
+  static String _recordKey(String base, [String? scope]) {
+    final resolved = scope ?? currentScopeKey;
+    return resolved.isEmpty ? base : '${base}_$resolved';
+  }
+
+  /// key 是否已经带书库前缀（8 位十六进制 + 下划线）。书路径以 `/` 开头，
+  /// 不会和这个形状撞上。
+  static bool _hasScopePrefix(String key, String prefix) {
+    if (!key.startsWith(prefix)) return false;
+    final rest = key.substring(prefix.length);
+    if (rest.length < 10 || rest[8] != '_') return false;
+    for (var i = 0; i < 8; i++) {
+      final c = rest.codeUnitAt(i);
+      final isDigit = c >= 0x30 && c <= 0x39;
+      final isLowerHex = c >= 0x61 && c <= 0x66;
+      if (!isDigit && !isLowerHex) return false;
+    }
+    return true;
+  }
+
+  /// 先读隔离后的记录，读不到再兼容旧版本没隔离的那份，并搬到当前书库。
+  ///
+  /// 搬迁后删旧键：旧数据无法判断属于哪台服务器，只能归给当前配置；
+  /// 留着的话，以后换服务器还会被当成新服务器自己的进度。
+  static String? _readWithLegacy(String legacyKey, String scopedKey) {
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return null;
+    final value = prefs.getString(scopedKey);
+    if (value != null && value.isNotEmpty) return value;
+    if (scopedKey == legacyKey) return null;
+    final legacy = prefs.getString(legacyKey);
+    if (legacy == null || legacy.isEmpty) return null;
+    unawaited(_migrateValue(scopedKey, legacy, legacyKey));
+    return legacy;
+  }
+
+  static Future<void> _migrateValue(String target, String value, String legacyKey) async {
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return;
+    try {
+      // 目标已经被更新的数据写过就不覆盖，只把旧键清掉。
+      if (prefs.getString(target) == null) await prefs.setString(target, value);
+      await prefs.remove(legacyKey);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'migrate $legacyKey failed: $e');
+    }
+  }
+
+  // ------------------------------------------------ 供书签/元数据/统计模块复用
+
+  /// 单条记录的键（当前书库）：`base + '_' + scope`。没有配置时就是旧键名。
+  static String scopedRecordKey(String baseKey) => _recordKey(baseKey);
+
+  /// 读单条记录：先读当前书库，读不到再兼容旧版无隔离数据并搬过来。
+  static String? readScopedRecord(String baseKey) => _readWithLegacy(baseKey, _recordKey(baseKey));
+
+  static void writeScopedRecord(String baseKey, String value) =>
+      SPUtils.prefs?.setString(_recordKey(baseKey), value);
+
+  static void removeScopedRecord(String baseKey) => _removeRecord(baseKey);
+
+  /// bool 型记录（「自动匹配过了」这类标记），同样按书库隔离。
+  static bool readScopedFlag(String baseKey) {
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return false;
+    final key = _recordKey(baseKey);
+    final value = prefs.getBool(key);
+    if (value != null) return value;
+    if (key == baseKey) return false;
+    final legacy = prefs.getBool(baseKey) ?? false;
+    if (legacy) {
+      prefs.setBool(key, true);
+      prefs.remove(baseKey);
+    }
+    return legacy;
+  }
+
+  static void writeScopedFlag(String baseKey, bool value) {
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return;
+    final key = _recordKey(baseKey);
+    prefs.setBool(key, value);
+    if (key != baseKey) prefs.remove(baseKey);
+  }
+
   // ------------------------------------------------------------ 服务器配置
 
   static Future<bool> saveConfig(WebDavConfig config) async {
-    revision.value++;
+    // 先读旧配置：判断「没填密码时能不能沿用会话密码」必须看保存前的账号。
+    final previous = _decodeConfig();
     var passwordStored = true;
     if (config.rememberPassword && config.password.isNotEmpty) {
       // 勾了记住密码：进安全存储（iOS 钥匙串），配置文件里只留空串。
@@ -46,7 +169,6 @@ class WebDavStore {
     } else {
       // 没填密码（没勾「记住密码」）：只有服务器和账号都没换，才沿用本次运行期记住的那个。
       // 换了服务器还带旧密码过去，等于把密码发给了别人。
-      final previous = loadConfig();
       final sameAccount = previous != null &&
           previous.scheme == config.scheme &&
           previous.displayHost == config.displayHost &&
@@ -55,6 +177,9 @@ class WebDavStore {
       if (!sameAccount) _sessionPassword = '';
     }
     await SPUtils.prefs?.setString(_keyConfig, jsonEncode(config.toJson()));
+    // 配置真正落盘之后再通知界面：首屏网关收到通知会立刻 loadConfig()。
+    // 先通知后写盘时，首次配置会读到空配置，界面停在配置页且不会再收到通知。
+    revision.value++;
     return passwordStored;
   }
 
@@ -84,50 +209,58 @@ class WebDavStore {
     }
   }
 
-  static WebDavConfig? loadConfig() {
+  /// 只读配置 JSON，不合并安全存储/会话密码。判断账号是否变化时用它。
+  static WebDavConfig? _decodeConfig() {
     final json = SPUtils.prefs?.getString(_keyConfig);
     if (json == null || json.isEmpty) return null;
     try {
       final decoded = jsonDecode(json);
       if (decoded is! Map) return null;
-      var config = WebDavConfig.fromJson(Map<String, dynamic>.from(decoded));
+      final config = WebDavConfig.fromJson(Map<String, dynamic>.from(decoded));
       if (config.host.trim().isEmpty) return null;
-      if (config.password.isEmpty && config.rememberPassword) {
-        final stored = SecureStore.read(SecureStore.webdavPassword);
-        if (stored != null && stored.isNotEmpty) {
-          config = WebDavConfig(
-            scheme: config.scheme,
-            host: config.host,
-            port: config.port,
-            rootPath: config.rootPath,
-            username: config.username,
-            password: stored,
-            rememberPassword: true,
-          );
-        }
-      }
-      if (config.password.isEmpty && _sessionPassword.isNotEmpty) {
-        config = WebDavConfig(
-          scheme: config.scheme,
-          host: config.host,
-          port: config.port,
-          rootPath: config.rootPath,
-          username: config.username,
-          password: _sessionPassword,
-          rememberPassword: false,
-        );
-      }
       return config;
     } catch (_) {
       return null;
     }
   }
 
+  static WebDavConfig? loadConfig() {
+    var config = _decodeConfig();
+    if (config == null) return null;
+    if (config.password.isEmpty && config.rememberPassword) {
+      final stored = SecureStore.read(SecureStore.webdavPassword);
+      if (stored != null && stored.isNotEmpty) {
+        config = WebDavConfig(
+          scheme: config.scheme,
+          host: config.host,
+          port: config.port,
+          rootPath: config.rootPath,
+          username: config.username,
+          password: stored,
+          rememberPassword: true,
+        );
+      }
+    }
+    if (config.password.isEmpty && _sessionPassword.isNotEmpty) {
+      config = WebDavConfig(
+        scheme: config.scheme,
+        host: config.host,
+        port: config.port,
+        rootPath: config.rootPath,
+        username: config.username,
+        password: _sessionPassword,
+        rememberPassword: false,
+      );
+    }
+    return config;
+  }
+
   static Future<void> clearConfig() async {
-    revision.value++;
     _sessionPassword = '';
     await SecureStore.delete(SecureStore.webdavPassword);
-    SPUtils.prefs?.remove(_keyConfig);
+    // 先删配置再通知：和 saveConfig 同理，不能让界面在删除完成前读到旧配置。
+    await SPUtils.prefs?.remove(_keyConfig);
+    revision.value++;
   }
 
   // ---------------------------------------------------------------- 进度
@@ -135,10 +268,10 @@ class WebDavStore {
   /// 排队的进度写盘（保序）。每笔写完才轮到下一笔，flushWrites 能等到全部落盘。
   static Future<void> _progressWrites = Future<void>.value();
 
-  static void saveProgress(WebDavProgress progress) {
+  static void saveProgress(WebDavProgress progress, {String? scopeKey}) {
     final prefs = SPUtils.prefs;
     if (prefs == null) return;
-    final key = '$_progressPrefix${progress.bookPath}';
+    final key = _scopedKey(_progressPrefix, progress.bookPath, scopeKey);
     final value = jsonEncode(progress.toJson());
     // fire-and-forget 改为链式排队：调用方照旧不同步等待，但退后台时能
     // 通过 [flushWrites] 把没写完的进度真正落盘再走。
@@ -154,8 +287,15 @@ class WebDavStore {
   /// 等所有排队的进度写盘完成（退后台/被系统回收前调用）。
   static Future<void> flushWrites() => _progressWrites;
 
-  static WebDavProgress? loadProgress(String bookPath) {
-    final json = SPUtils.prefs?.getString('$_progressPrefix$bookPath');
+  static WebDavProgress? loadProgress(String bookPath, {String? scopeKey}) {
+    final current = currentScopeKey;
+    final scope = scopeKey ?? current;
+    final key = _scopedKey(_progressPrefix, bookPath, scope);
+    var json = SPUtils.prefs?.getString(key);
+    // 只对「当前配置」做旧数据兼容：显式按别的书库读时绝不串读。
+    if ((json == null || json.isEmpty) && scope == current) {
+      json = _readWithLegacy('$_progressPrefix$bookPath', key);
+    }
     if (json == null || json.isEmpty) return null;
     try {
       final decoded = jsonDecode(json);
@@ -166,12 +306,20 @@ class WebDavStore {
     }
   }
 
-  static void clearProgress(String bookPath) {
+  static void clearProgress(String bookPath, {String? scopeKey}) {
+    final current = currentScopeKey;
+    final scope = scopeKey ?? current;
+    final key = _scopedKey(_progressPrefix, bookPath, scope);
     // 清除也挂进 saveProgress 同一条串行链：保证在既有排队写入之后执行，
     // 不会被随后才落盘的写入「复活」；flushWrites 同样能等到它完成。
     _progressWrites = _progressWrites.then((_) async {
       try {
-        await SPUtils.prefs?.remove('$_progressPrefix$bookPath');
+        final prefs = SPUtils.prefs;
+        await prefs?.remove(key);
+        if (scope == current) {
+          final legacy = '$_progressPrefix$bookPath';
+          if (legacy != key) await prefs?.remove(legacy);
+        }
       } catch (e) {
         LogUtils.loge('WEBDAV', 'clear progress failed: $e');
       }
@@ -179,16 +327,31 @@ class WebDavStore {
   }
 
   /// 所有存过进度的书（新的在前）。「听完的书」用：`isFinished` 的就是听过的。
-  static List<WebDavProgress> loadAllProgress() {
+  static List<WebDavProgress> loadAllProgress({String? scopeKey}) {
+    final current = currentScopeKey;
+    final scope = scopeKey ?? current;
+    final scopedPrefix = scope.isEmpty ? null : '$_progressPrefix${scope}_';
     final result = <WebDavProgress>[];
-    for (final key in SPUtils.prefs?.getKeys() ?? const <String>{}) {
+    for (final key in (SPUtils.prefs?.getKeys() ?? const <String>{}).toList()) {
       if (!key.startsWith(_progressPrefix)) continue;
+      final isScoped = _hasScopePrefix(key, _progressPrefix);
+      if (isScoped) {
+        if (scopedPrefix == null || !key.startsWith(scopedPrefix)) continue;
+      } else if (scope != current) {
+        // 查别的书库时，旧格式数据不知道该属于谁，不能算进去。
+        continue;
+      }
       final json = SPUtils.prefs?.getString(key);
       if (json == null || json.isEmpty) continue;
       try {
         final decoded = jsonDecode(json);
         if (decoded is! Map) continue;
         result.add(WebDavProgress.fromJson(Map<String, dynamic>.from(decoded)));
+        // 当前书库的旧格式数据：顺手搬进隔离命名空间，以后换服务器不会串读。
+        if (!isScoped && scope.isNotEmpty) {
+          final bookPath = key.substring(_progressPrefix.length);
+          unawaited(_migrateValue(_scopedKey(_progressPrefix, bookPath, scope), json, key));
+        }
       } catch (_) {}
     }
     result.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
@@ -201,7 +364,7 @@ class WebDavStore {
 
   /// 置顶的书，最新收藏的在前。书架最上面单独一个「置顶」分区。
   static List<String> loadFavorites() {
-    final json = SPUtils.prefs?.getString(_keyFavorites);
+    final json = _readWithLegacy(_keyFavorites, _recordKey(_keyFavorites));
     if (json == null || json.isEmpty) return <String>[];
     try {
       final decoded = jsonDecode(json);
@@ -215,12 +378,13 @@ class WebDavStore {
   /// 收藏/取消收藏。返回收藏后的状态（true=已置顶）。
   static bool toggleFavorite(String bookPath) {
     final favorites = loadFavorites();
+    final key = _recordKey(_keyFavorites);
     if (favorites.remove(bookPath)) {
-      SPUtils.prefs?.setString(_keyFavorites, jsonEncode(favorites));
+      SPUtils.prefs?.setString(key, jsonEncode(favorites));
       return false;
     }
     favorites.insert(0, bookPath);
-    SPUtils.prefs?.setString(_keyFavorites, jsonEncode(favorites));
+    SPUtils.prefs?.setString(key, jsonEncode(favorites));
     return true;
   }
 
@@ -228,15 +392,26 @@ class WebDavStore {
 
   /// 用户亲手选的封面。这是用户数据，放 Documents（不进系统可回收的缓存目录）。
   /// 书架/详情/通知栏的封面都以它为最高优先级。
-  static Future<Directory> _customCoverDir() async {
+  ///
+  /// 按书库分目录：两台服务器都有 /Books/三国演义 时，各自的封面不会互相覆盖。
+  static Future<Directory> _customCoverBaseDir() async {
     final docs = await getApplicationDocumentsDirectory();
     return Directory('${docs.path}${Platform.pathSeparator}custom_covers');
   }
 
+  static Future<Directory> _customCoverDir() async {
+    final base = await _customCoverBaseDir();
+    final scope = currentScopeKey;
+    return scope.isEmpty ? base : Directory('${base.path}${Platform.pathSeparator}$scope');
+  }
+
   static String _customCoverKey(String bookPath) => WebDavApi.djb2Hex(bookPath);
 
+  static String _customCoverRevKey(String bookPath) =>
+      _scopedKey('webdav_custom_cover_rev_', _customCoverKey(bookPath));
+
   static int _customCoverVersion(String bookPath) =>
-      SPUtils.prefs?.getInt('webdav_custom_cover_rev_${WebDavApi.djb2Hex(bookPath)}') ?? 0;
+      SPUtils.prefs?.getInt(_customCoverRevKey(bookPath)) ?? 0;
 
   /// 当前自定义封面的版本号（BookCover 用它感知「刚换了封面」）。
   static int customCoverVersionOf(String bookPath) => _customCoverVersion(bookPath);
@@ -253,8 +428,15 @@ class WebDavStore {
       final other = File('${dir.path}${Platform.pathSeparator}$key.${ext == 'png' ? 'jpg' : 'png'}');
       if (await other.exists()) await other.delete();
       await File(sourcePath).copy(target.path);
-      await SPUtils.prefs?.setInt('webdav_custom_cover_rev_${WebDavApi.djb2Hex(bookPath)}',
-          _customCoverVersion(bookPath) + 1);
+      // 旧版没有书库子目录：搬到当前书库后把旧图删掉，免得以后串到别的服务器。
+      final legacyDir = await _customCoverBaseDir();
+      if (legacyDir.path != dir.path) {
+        for (final oldExt in const ['png', 'jpg']) {
+          final legacy = File('${legacyDir.path}${Platform.pathSeparator}$key.$oldExt');
+          if (await legacy.exists()) await legacy.delete();
+        }
+      }
+      await SPUtils.prefs?.setInt(_customCoverRevKey(bookPath), _customCoverVersion(bookPath) + 1);
       return target.path;
     } catch (e) {
       LogUtils.loge('WEBDAV', 'saveCustomCover failed: $e');
@@ -264,9 +446,17 @@ class WebDavStore {
 
   /// 用户自定义的封面文件；没设过返回 null。
   static Future<String?> loadCustomCover(String bookPath) async {
+    final key = _customCoverKey(bookPath);
     final dir = await _customCoverDir();
     for (final ext in const ['png', 'jpg']) {
-      final file = File('${dir.path}${Platform.pathSeparator}${_customCoverKey(bookPath)}.$ext');
+      final file = File('${dir.path}${Platform.pathSeparator}$key.$ext');
+      if (await file.exists()) return file.path;
+    }
+    // 旧版封面平铺在 custom_covers 下：兼容读一次。
+    final legacyDir = await _customCoverBaseDir();
+    if (legacyDir.path == dir.path) return null;
+    for (final ext in const ['png', 'jpg']) {
+      final file = File('${legacyDir.path}${Platform.pathSeparator}$key.$ext');
       if (await file.exists()) return file.path;
     }
     return null;
@@ -274,13 +464,17 @@ class WebDavStore {
 
   static Future<void> clearCustomCover(String bookPath) async {
     try {
-      final dir = await _customCoverDir();
-      for (final ext in const ['png', 'jpg']) {
-        final file = File('${dir.path}${Platform.pathSeparator}${_customCoverKey(bookPath)}.$ext');
-        if (await file.exists()) await file.delete();
+      final key = _customCoverKey(bookPath);
+      final dirs = <Directory>[await _customCoverDir()];
+      final legacyDir = await _customCoverBaseDir();
+      if (legacyDir.path != dirs.first.path) dirs.add(legacyDir);
+      for (final dir in dirs) {
+        for (final ext in const ['png', 'jpg']) {
+          final file = File('${dir.path}${Platform.pathSeparator}$key.$ext');
+          if (await file.exists()) await file.delete();
+        }
       }
-      await SPUtils.prefs?.setInt('webdav_custom_cover_rev_${WebDavApi.djb2Hex(bookPath)}',
-          _customCoverVersion(bookPath) + 1);
+      await SPUtils.prefs?.setInt(_customCoverRevKey(bookPath), _customCoverVersion(bookPath) + 1);
     } catch (e) {
       LogUtils.loge('WEBDAV', 'clearCustomCover failed: $e');
     }
@@ -288,9 +482,16 @@ class WebDavStore {
 
   // ------------------------------------------------------------ 最近播放
 
+  static void _removeRecord(String base) {
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return;
+    prefs.remove(_recordKey(base));
+    prefs.remove(base);
+  }
+
   static void saveLastPlaying({required String bookPath, required String bookName}) {
     SPUtils.prefs?.setString(
-      _keyLastPlaying,
+      _recordKey(_keyLastPlaying),
       jsonEncode({
         'bookPath': bookPath,
         'bookName': bookName,
@@ -301,7 +502,7 @@ class WebDavStore {
 
   /// 返回 `{bookPath, bookName}`；没有记录时为 null。
   static Map<String, String>? loadLastPlaying() {
-    final json = SPUtils.prefs?.getString(_keyLastPlaying);
+    final json = _readWithLegacy(_keyLastPlaying, _recordKey(_keyLastPlaying));
     if (json == null || json.isEmpty) return null;
     try {
       final decoded = jsonDecode(json);
@@ -318,18 +519,18 @@ class WebDavStore {
   }
 
   static void clearLastPlaying() {
-    SPUtils.prefs?.remove(_keyLastPlaying);
+    _removeRecord(_keyLastPlaying);
   }
 
   // ------------------------------------------------------ 睡眠定时停止
 
   /// 睡眠定时停下时记一笔：停在哪儿、定时是从哪儿开始的。只有最近这一次。
   static void saveSleepStop(WebDavSleepStop stop) {
-    SPUtils.prefs?.setString(_keySleepStop, jsonEncode(stop.toJson()));
+    SPUtils.prefs?.setString(_recordKey(_keySleepStop), jsonEncode(stop.toJson()));
   }
 
   static WebDavSleepStop? loadSleepStop() {
-    final json = SPUtils.prefs?.getString(_keySleepStop);
+    final json = _readWithLegacy(_keySleepStop, _recordKey(_keySleepStop));
     if (json == null || json.isEmpty) return null;
     try {
       return WebDavSleepStop.fromJson(jsonDecode(json));
@@ -339,16 +540,20 @@ class WebDavStore {
   }
 
   static void clearSleepStop() {
-    SPUtils.prefs?.remove(_keySleepStop);
+    _removeRecord(_keySleepStop);
   }
 
   // ---------------------------------------------------------- 跳过片头片尾
 
   static const String _skipPrefix = 'webdav_skip_';
 
+  /// 「跳过片头片尾」设置的版本号。播放器每集读一次设置，改完设置要立刻失效。
+  static int skipSettingsRevision = 0;
+
   /// 某本书的「跳过片头片尾」设置；没设置过返回 null。
   static WebDavSkipSettings? loadSkip(String bookKey) {
-    final json = SPUtils.prefs?.getString('$_skipPrefix$bookKey');
+    final key = _scopedKey(_skipPrefix, bookKey);
+    final json = _readWithLegacy('$_skipPrefix$bookKey', key);
     if (json == null || json.isEmpty) return null;
     try {
       return WebDavSkipSettings.fromJson(jsonDecode(json));
@@ -363,10 +568,20 @@ class WebDavStore {
       clearSkip(bookKey);
       return;
     }
-    SPUtils.prefs?.setString('$_skipPrefix$bookKey', jsonEncode(settings.toJson()));
+    final key = _scopedKey(_skipPrefix, bookKey);
+    SPUtils.prefs?.setString(key, jsonEncode(settings.toJson()));
+    // 旧键搬走后删除，避免以后换服务器串读。
+    if (key != '$_skipPrefix$bookKey') SPUtils.prefs?.remove('$_skipPrefix$bookKey');
+    skipSettingsRevision++;
   }
 
-  static void clearSkip(String bookKey) => SPUtils.prefs?.remove('$_skipPrefix$bookKey');
+  static void clearSkip(String bookKey) {
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return;
+    prefs.remove(_scopedKey(_skipPrefix, bookKey));
+    prefs.remove('$_skipPrefix$bookKey');
+    skipSettingsRevision++;
+  }
 
   // ---------------------------------------------------------- 封面位置
 
@@ -374,32 +589,46 @@ class WebDavStore {
   /// 已确认书目录里没有封面图时存这个值，免得每次都去列目录。
   static const String noCover = '-';
 
+  static String _coverHrefKey(String bookPath) =>
+      _scopedKey(_coverPrefix, WebDavApi.djb2Hex(bookPath));
+
+  static String _legacyCoverHrefKey(String bookPath) =>
+      '$_coverPrefix${WebDavApi.djb2Hex(bookPath)}';
+
   static void saveCoverHref(String bookPath, String hrefPath) {
-    SPUtils.prefs?.setString('$_coverPrefix${WebDavApi.djb2Hex(bookPath)}', hrefPath);
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return;
+    final key = _coverHrefKey(bookPath);
+    final legacy = _legacyCoverHrefKey(bookPath);
+    prefs.setString(key, hrefPath);
+    if (key != legacy) prefs.remove(legacy);
   }
 
   static String? loadCoverHref(String bookPath) {
-    final href = SPUtils.prefs?.getString('$_coverPrefix${WebDavApi.djb2Hex(bookPath)}');
+    final href = _readWithLegacy(_legacyCoverHrefKey(bookPath), _coverHrefKey(bookPath));
     return href == null || href.isEmpty ? null : href;
   }
 
   static void clearCoverHref(String bookPath) {
-    SPUtils.prefs?.remove('$_coverPrefix${WebDavApi.djb2Hex(bookPath)}');
+    final prefs = SPUtils.prefs;
+    if (prefs == null) return;
+    prefs.remove(_coverHrefKey(bookPath));
+    prefs.remove(_legacyCoverHrefKey(bookPath));
   }
 
   // -------------------------------------------------------- 书架扫描结果
 
   static void saveShelf(String json) {
-    SPUtils.prefs?.setString(_keyShelf, json);
+    SPUtils.prefs?.setString(_recordKey(_keyShelf), json);
   }
 
   static String? loadShelf() {
-    final json = SPUtils.prefs?.getString(_keyShelf);
+    final json = _readWithLegacy(_keyShelf, _recordKey(_keyShelf));
     return json == null || json.isEmpty ? null : json;
   }
 
   static void clearShelf() {
-    SPUtils.prefs?.remove(_keyShelf);
+    _removeRecord(_keyShelf);
   }
 
   // ---------------------------------------------------------- 分类与标签
@@ -451,7 +680,14 @@ class WebDavStore {
   }
 
   /// 分类/标签 map 里书的键：书路径的稳定 hash（Dart hashCode 每次启动不同，不能用）。
-  static String _bookKey(String bookPath) => WebDavApi.djb2Hex(bookPath);
+  /// 带书库前缀：两台服务器的同名路径不会共用分类和标签。
+  static String _bookKey(String bookPath) {
+    final raw = WebDavApi.djb2Hex(bookPath);
+    final scope = currentScopeKey;
+    return scope.isEmpty ? raw : '${scope}_$raw';
+  }
+
+  static String _legacyBookKey(String bookPath) => WebDavApi.djb2Hex(bookPath);
 
   static Map<String, String> _loadCategoryMap() {
     final json = SPUtils.prefs?.getString(_keyBookCategoryMap);
@@ -478,7 +714,11 @@ class WebDavStore {
 
   /// 书的分类标识（预设 key 或自定义名）；未分类返回 null。
   static String? categoryOf(String bookPath) {
-    return _loadCategoryMap()[_bookKey(bookPath)];
+    final map = _loadCategoryMap();
+    final value = map[_bookKey(bookPath)];
+    if (value != null) return value;
+    // 旧版没有书库前缀：兼容读一次。
+    return map[_legacyBookKey(bookPath)];
   }
 
   /// 设置书的分类（单选）。[id] 传 null 清除分类（回到未分类）。
@@ -500,7 +740,7 @@ class WebDavStore {
     try {
       final decoded = jsonDecode(json);
       if (decoded is! Map) return <String>[];
-      final value = decoded[_bookKey(bookPath)];
+      final value = decoded[_bookKey(bookPath)] ?? decoded[_legacyBookKey(bookPath)];
       if (value is! List) return <String>[];
       return [
         for (final item in value)

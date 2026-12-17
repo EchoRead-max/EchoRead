@@ -48,6 +48,7 @@ class WebDavApi {
       '    <d:resourcetype/>\n'
       '    <d:getcontentlength/>\n'
       '    <d:getlastmodified/>\n'
+      '    <d:getetag/>\n'
       '  </d:prop>\n'
       '</d:propfind>\n';
 
@@ -111,7 +112,12 @@ class WebDavApi {
 
   bool _isTransientListError(WebDavException e) {
     final code = e.statusCode;
-    return e.isNetworkError || code == 404 || (code != null && code >= 500);
+    // 404：网关挂载闪断；5xx / 429 限流 / 408 超时：服务器暂时不行，隔一下再试。
+    return e.isNetworkError ||
+        code == 404 ||
+        code == 408 ||
+        code == 429 ||
+        (code != null && code >= 500);
   }
 
   Future<List<WebDavEntry>> _listDirOnce(String dirPath) async {
@@ -131,7 +137,9 @@ class WebDavApi {
     for (var hop = 0; hop < 2 && _isRedirect(response.statusCode); hop++) {
       final location = response.headers['location'];
       if (location == null || location.isEmpty) break;
-      current = config.resolveLocation(location, current);
+      final target = config.resolveLocation(location, current);
+      ensureSafeRedirect(current, target);
+      current = target;
       response = await _propfind(current, authenticated: _sameOrigin(current, origin));
     }
     _ensureOk(response, 'webdav.err_list');
@@ -185,16 +193,18 @@ class WebDavApi {
     return builder.takeBytes();
   }
 
-  /// 这份配置的隔离键：服务器、根路径、账号任一不同都算不同的「书库」。
-  /// 目录缓存这类只认路径的地方用它当命名空间，换服务器/换账号不会串到旧数据。
-  String get scopeKey => WebDavApi.djb2Hex(
+  /// 配置的书库隔离键：服务器、根路径、账号任一不同都算不同的「书库」。
+  /// 目录缓存、播放进度等只认路径的数据都用它当命名空间。
+  static String scopeKeyOf(WebDavConfig config) => djb2Hex(
       '${config.scheme}|${config.host}|${config.port}|${config.rootPath}|${config.username}');
+
+  String get scopeKey => scopeKeyOf(config);
 
   /// 发 GET，自己跟随重定向（最多 3 跳）。
   ///
   /// 跳到别的主机时不再带密码。否则服务器上的一个跳转、或者被改了配置的反向代理，
   /// 就能把 WebDAV 的账号密码原样送到第三方手里。
-  Future<http.StreamedResponse> getWithRedirects(String hrefPath, {String? range}) async {
+  Future<http.StreamedResponse> getWithRedirects(String hrefPath, {String? range, String? ifRange}) async {
     final origin = config.uriFor('/');
     var uri = config.uriFor(hrefPath);
     for (var hop = 0; ; hop++) {
@@ -202,12 +212,15 @@ class WebDavApi {
         ..followRedirects = false
         ..headers.addAll(_sameOrigin(uri, origin) ? authHeaders : const <String, String>{});
       if (range != null && range.isNotEmpty) request.headers['Range'] = range;
+      if (ifRange != null && ifRange.isNotEmpty) request.headers['If-Range'] = ifRange;
       final response = await sharedClient.send(request).timeout(timeout);
       if (hop >= 3 || !_isRedirect(response.statusCode)) return response;
       final location = response.headers['location'];
       if (location == null || location.isEmpty) return response;
       closeBody(response);
-      uri = config.resolveLocation(location, uri);
+      final target = config.resolveLocation(location, uri);
+      ensureSafeRedirect(uri, target);
+      uri = target;
     }
   }
 
@@ -224,6 +237,24 @@ class WebDavApi {
 
   static bool _isRedirect(int status) =>
       status == 301 || status == 302 || status == 307 || status == 308;
+
+  /// 跟随重定向前做安全检查：只允许 http/https，且 HTTPS 绝不降级到 HTTP。
+  ///
+  /// 服务器配置、反向代理、或者被篡改的响应都可能把一次 HTTPS 请求重定向到
+  /// 明文 HTTP；那样认证头和音频内容都会裸奔，必须直接拒绝。
+  static void ensureSafeRedirect(Uri from, Uri to) {
+    final scheme = to.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      throw WebDavException('webdav.err_redirect'.tr());
+    }
+    if (from.scheme.toLowerCase() == 'https' && scheme != 'https') {
+      throw WebDavException('webdav.err_redirect_insecure'.tr());
+    }
+    // 重定向目标自带 user:pass@ 时不能带过去，也不该接受这种地址。
+    if (to.userInfo.isNotEmpty) {
+      throw WebDavException('webdav.err_redirect'.tr());
+    }
+  }
 
   static bool _sameOrigin(Uri a, Uri b) => a.scheme == b.scheme && a.host == b.host && a.port == b.port;
 
@@ -325,11 +356,13 @@ class WebDavApi {
         path = WebDavHref.normalize(path.substring(rootPath.length));
       }
       final lengthText = _descendant(node, 'getcontentlength')?.innerText.trim();
+      final etagText = _descendant(node, 'getetag')?.innerText.trim();
       entries.add(WebDavEntry(
         hrefPath: path,
         name: WebDavHref.nameOf(path),
         isCollection: node.descendants.any((d) => d is XmlElement && d.name.local == 'collection'),
         contentLength: lengthText == null ? null : int.tryParse(lengthText),
+        etag: etagText ?? '',
       ));
     }
     entries.sort(compareEntries);

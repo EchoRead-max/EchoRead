@@ -9,13 +9,23 @@ class WebDavHref {
   static final RegExp _origin = RegExp(r'^https?://[^/]+', caseSensitive: false);
 
   /// 把任意形态的 href 规范化。根目录返回 `/`。
+  ///
+  /// `.` / `..` 段（包括百分号编码的 `%2e%2e`、编码斜杠拆出来的）一律丢弃：
+  /// 服务器返回的 href 不能把请求带出配置的根路径。
   static String normalize(String raw) {
     final withoutOrigin = raw.trim().replaceFirst(_origin, '');
-    final segments = withoutOrigin
-        .split('/')
-        .where((s) => s.isNotEmpty)
-        .map(decodeSegment)
-        .toList();
+    final segments = <String>[];
+    for (final rawSegment in withoutOrigin.split('/')) {
+      if (rawSegment.isEmpty) continue;
+      final decoded = decodeSegment(rawSegment);
+      // 解码后可能带出 `/`（%2F）：再拆一次，逐段校验，别让一段里藏两级路径。
+      for (final part in decoded.split('/')) {
+        if (part.isEmpty || part == '.' || part == '..') continue;
+        // NUL 在路径里没有意义，留着会污染落盘文件名和 URL。
+        if (part.contains('\x00')) continue;
+        segments.add(part);
+      }
+    }
     if (segments.isEmpty) return '/';
     return '/${segments.join('/')}';
   }
@@ -129,6 +139,90 @@ class WebDavConfig {
       rememberPassword: json['rememberPassword'] == true,
     );
   }
+
+  static final RegExp _portPattern = RegExp(r'^\d+$');
+  static final RegExp _hostForbidden = RegExp(r'[\s/?#@%\\]');
+  static final RegExp _controlChars = RegExp(r'[\x00-\x1f\x7f]');
+
+  /// 从表单字段组装并校验配置。
+  ///
+  /// 端口留空才用协议默认端口；显式填了非数字、0、负数或超过 65535 都拒绝，
+  /// 绝不静默改成默认端口（那会连到错误的服务，而不是给出明确的配置错误）。
+  static WebDavConfigDraft fromInput({
+    required String scheme,
+    required String host,
+    required String port,
+    required String rootPath,
+    required String username,
+    required String password,
+    required bool rememberPassword,
+  }) {
+    var hostValue = host.trim();
+    if (hostValue.startsWith('[') && hostValue.endsWith(']')) {
+      hostValue = hostValue.substring(1, hostValue.length - 1);
+    }
+    if (hostValue.isEmpty) {
+      return const WebDavConfigDraft._(errorKey: 'webdav.host_required');
+    }
+    if (_hostForbidden.hasMatch(hostValue) || _controlChars.hasMatch(hostValue)) {
+      return const WebDavConfigDraft._(errorKey: 'webdav.host_invalid');
+    }
+    if (hostValue.contains(':')) {
+      // IPv6 字面量：借 Uri 的解析器验一遍。含端口（a:b）或非法地址都会失败。
+      try {
+        final probe = Uri.parse('https://[$hostValue]/');
+        if (probe.host != hostValue) {
+          return const WebDavConfigDraft._(errorKey: 'webdav.host_invalid');
+        }
+      } catch (_) {
+        return const WebDavConfigDraft._(errorKey: 'webdav.host_invalid');
+      }
+    } else if (hostValue.startsWith('.') ||
+        hostValue.endsWith('.') ||
+        hostValue.contains('..')) {
+      return const WebDavConfigDraft._(errorKey: 'webdav.host_invalid');
+    }
+
+    final portText = port.trim();
+    var portValue = 0;
+    if (portText.isNotEmpty) {
+      if (!_portPattern.hasMatch(portText)) {
+        return const WebDavConfigDraft._(errorKey: 'webdav.port_invalid');
+      }
+      final parsed = int.tryParse(portText);
+      if (parsed == null || parsed < 1 || parsed > 65535) {
+        return const WebDavConfigDraft._(errorKey: 'webdav.port_invalid');
+      }
+      portValue = parsed;
+    }
+
+    final rootText = rootPath.trim();
+    if (rootText.contains('?') || rootText.contains('#')) {
+      return const WebDavConfigDraft._(errorKey: 'webdav.root_path_invalid');
+    }
+
+    return WebDavConfigDraft._(
+      config: WebDavConfig(
+        scheme: scheme == schemeHttp ? schemeHttp : schemeHttps,
+        host: hostValue,
+        port: portValue,
+        rootPath: rootText.isEmpty ? '' : WebDavHref.normalize(rootText),
+        username: username.trim(),
+        password: password,
+        rememberPassword: rememberPassword,
+      ),
+    );
+  }
+}
+
+/// 表单校验结果：要么拿到可用配置，要么拿到可直接 `.tr()` 的错误 key。
+class WebDavConfigDraft {
+  const WebDavConfigDraft._({this.config, this.errorKey});
+
+  final WebDavConfig? config;
+  final String? errorKey;
+
+  bool get ok => config != null;
 }
 
 /// PROPFIND 返回的一个目录条目。
@@ -144,11 +238,16 @@ class WebDavEntry {
   /// 文件字节数；目录或服务器未给出时为 null。
   final int? contentLength;
 
+  /// 服务器给的文件版本标识（ETag）。为空表示服务器没给。
+  /// 断点续传和「缓存还是不是服务器上那份」都靠它判断。
+  final String etag;
+
   const WebDavEntry({
     required this.hrefPath,
     required this.name,
     required this.isCollection,
     this.contentLength,
+    this.etag = '',
   });
 
   /// 缓存清单等处的持久化形态。
@@ -157,6 +256,7 @@ class WebDavEntry {
         'name': name,
         'dir': isCollection,
         'size': contentLength,
+        'etag': etag,
       };
 
   factory WebDavEntry.fromJson(Map<String, dynamic> json) => WebDavEntry(
@@ -164,16 +264,18 @@ class WebDavEntry {
         name: (json['name'] ?? '') as String,
         isCollection: json['dir'] == true,
         contentLength: json['size'] is int ? json['size'] as int : null,
+        etag: (json['etag'] ?? '') as String,
       );
 
   /// 仅供缓存清单重建使用：路径未知时按书目录 + 相对路径拼出。
-  factory WebDavEntry.under(String dirPath, String relPath, {int? size}) {
+  factory WebDavEntry.under(String dirPath, String relPath, {int? size, String etag = ''}) {
     final base = dirPath == '/' ? '' : dirPath;
     return WebDavEntry(
       hrefPath: '$base/$relPath',
       name: WebDavHref.nameOf(relPath),
       isCollection: false,
       contentLength: size,
+      etag: etag,
     );
   }
 

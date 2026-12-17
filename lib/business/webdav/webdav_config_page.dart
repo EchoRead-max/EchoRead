@@ -76,27 +76,25 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
     });
   }
 
-  WebDavConfig? _buildConfig() {
+  WebDavConfigDraft _buildConfig() {
     _splitPastedUrl();
-    final host = _host.text.trim().replaceAll(RegExp(r'/+$'), '');
-    if (host.isEmpty) return null;
-    final parsedPort = int.tryParse(_port.text.trim()) ?? 0;
-    final port = parsedPort < 0 || parsedPort > 65535 ? 0 : parsedPort;
-    return WebDavConfig(
+    return WebDavConfig.fromInput(
       scheme: _scheme,
-      host: host,
-      port: port,
-      rootPath: _rootPath.text.trim(),
-      username: _username.text.trim(),
+      // 粘贴地址常带结尾斜杠；这里只去掉结尾的，别的非法字符交给校验报错。
+      host: _host.text.trim().replaceAll(RegExp(r'/+$'), ''),
+      port: _port.text,
+      rootPath: _rootPath.text,
+      username: _username.text,
       password: _password.text,
       rememberPassword: _rememberPassword,
     );
   }
 
   Future<void> _onTestConnection() async {
-    final config = _buildConfig();
+    final draft = _buildConfig();
+    final config = draft.config;
     if (config == null) {
-      ToastUtils.showError(context, 'webdav.host_required'.tr());
+      ToastUtils.showError(context, (draft.errorKey ?? 'webdav.host_required').tr());
       return;
     }
     setState(() => _testing = true);
@@ -111,9 +109,10 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
   }
 
   Future<void> _onSave() async {
-    final config = _buildConfig();
+    final draft = _buildConfig();
+    final config = draft.config;
     if (config == null) {
-      ToastUtils.showError(context, 'webdav.host_required'.tr());
+      ToastUtils.showError(context, (draft.errorKey ?? 'webdav.host_required').tr());
       return;
     }
     // HTTP 是明文传输，账号密码可被截获：保存前必须显式确认一次。

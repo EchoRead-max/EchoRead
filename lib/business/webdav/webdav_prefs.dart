@@ -57,6 +57,14 @@ class WebDavPrefs {
   static void setAutoDeleteFinished(bool value) =>
       SPUtils.prefs?.setBool(_keyAutoDeleteFinished, value);
 
+  static const String _keyCacheLimitMb = 'webdav_cache_limit_mb';
+
+  /// 缓存总量上限（MB）；0 = 不限（默认，避免静默删用户数据）。
+  /// 设了上限后按最后收听时间淘汰旧缓存，正在播放/下载的书不动。
+  static int get cacheLimitMb => SPUtils.prefs?.getInt(_keyCacheLimitMb) ?? 0;
+
+  static void setCacheLimitMb(int value) => SPUtils.prefs?.setInt(_keyCacheLimitMb, value);
+
   // ------------------------------------------------------------ 播放
 
   /// 启动时恢复上次的书并直接播放；关掉时只恢复到暂停状态。

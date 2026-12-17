@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
 
 /// 一条书签：某本书某一集的某个位置（±15 秒跳不回去的“这里有个坑”就靠它）。
 class WebDavBookmark {
@@ -45,12 +45,12 @@ class WebDavBookmark {
     if (bookPath is! String || bookPath.isEmpty) return null;
     return WebDavBookmark(
       bookPath: bookPath,
-      filePath: (json['filePath'] ?? '') as String,
-      fileIndex: (json['fileIndex'] as num?)?.toInt() ?? 0,
-      positionSeconds: (json['positionSeconds'] as num?)?.toDouble() ?? 0,
-      label: (json['label'] ?? '') as String,
-      episodeTitle: (json['episodeTitle'] ?? '') as String,
-      createdAt: DateTime.fromMillisecondsSinceEpoch((json['createdAt'] as num?)?.toInt() ?? 0),
+      filePath: (json['filePath'] ?? '').toString(),
+      fileIndex: json['fileIndex'] is num ? (json['fileIndex'] as num).toInt() : 0,
+      positionSeconds: json['positionSeconds'] is num ? (json['positionSeconds'] as num).toDouble() : 0,
+      label: (json['label'] ?? '').toString(),
+      episodeTitle: (json['episodeTitle'] ?? '').toString(),
+      createdAt: DateTime.fromMillisecondsSinceEpoch(json['createdAt'] is num ? (json['createdAt'] as num).toInt() : 0),
     );
   }
 }
@@ -61,10 +61,11 @@ class WebDavBookmarks {
 
   static const int maxPerBook = 50;
 
+  /// 每本书一个键，带书库隔离：两台服务器同路径的书签不会互相串。
   static String _key(String bookPath) => 'webdav_bookmarks_${WebDavApi.djb2Hex(bookPath)}';
 
   static List<WebDavBookmark> load(String bookPath) {
-    final json = SPUtils.prefs?.getString(_key(bookPath));
+    final json = WebDavStore.readScopedRecord(_key(bookPath));
     if (json == null || json.isEmpty) return <WebDavBookmark>[];
     try {
       final decoded = jsonDecode(json);
@@ -79,7 +80,7 @@ class WebDavBookmarks {
   }
 
   static void _save(String bookPath, List<WebDavBookmark> bookmarks) {
-    SPUtils.prefs?.setString(_key(bookPath), jsonEncode([for (final b in bookmarks) b.toJson()]));
+    WebDavStore.writeScopedRecord(_key(bookPath), jsonEncode([for (final b in bookmarks) b.toJson()]));
   }
 
   /// 加一条（新的在最前面），超出上限丢最旧的。

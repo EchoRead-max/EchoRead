@@ -18,6 +18,7 @@ import 'package:echoread/business/utils/app_locale.dart';
 import 'package:echoread/business/utils/app_lifecycle.dart';
 import 'package:echoread/business/utils/app_theme.dart';
 import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/widgets/foot_header/music_footer.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:easy_refresh/easy_refresh.dart';
@@ -78,15 +79,15 @@ void main() async {
           unawaited(WebDavPlayback.replayFromStart());
         } else if (player.playing) {
           WebDavPlayback.noteUserPause();
-          await player.pause();
+          await PlayerUtils.pause();
         } else {
           WebDavPlayback.noteUserPlay();
-          unawaited(player.play());
+          unawaited(PlayerUtils.play());
         }
       case 'next':
-        if (player.hasNext) await player.seekToNext();
+        if (player.hasNext) await PlayerUtils.next();
       case 'prev':
-        if (player.hasPrevious) await player.seekToPrevious();
+        if (player.hasPrevious) await PlayerUtils.previous();
     }
     return null;
   });
@@ -98,7 +99,7 @@ void main() async {
   AppTheme.initFromPrefs();
   await WebDavNetwork.init();
   // 要在 prefs 就绪之后，否则读到的永远是默认倍速。
-  player.setSpeed(SPUtils.getPlaySpeed());
+  unawaited(PlayerUtils.setSpeed(SPUtils.getPlaySpeed()));
 
   /**
    * 监听播放进度
@@ -195,8 +196,15 @@ Locale _resolveStartLocale() {
 Future<void> _prepareWebDavOnLaunch() async {
   try {
     final lastBookPath = WebDavStore.loadLastPlaying()?['bookPath'];
+    final scope = WebDavStore.currentScopeKey;
     await WebDavPlayback.resumeLastOnLaunch(autoPlay: WebDavPrefs.resumeOnLaunch);
-    await WebDavCacheManager.cleanupFinishedIfEnabled(exceptBookPath: lastBookPath);
+    await WebDavCacheManager.cleanupFinishedIfEnabled(
+      exceptBookPath: lastBookPath,
+      exceptScopeKey: scope.isEmpty ? null : scope,
+      launch: true,
+    );
+    // 用户设了缓存上限时，启动顺手把超出的旧缓存淘汰掉（0=不限，直接返回）。
+    await WebDavCacheManager.enforceCacheLimit();
   } catch (e) {
     LogUtils.loge(TAG.PLAYER, 'prepare on launch failed: $e');
   }
@@ -216,6 +224,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 手动缓存因空间不足被暂停：给一次可见提示（自动缓存只记日志，避免打扰）。
+    WebDavCacheManager.onStorageLow = () {
+      final ctx = navigatorKey.currentContext;
+      if (ctx != null) ToastUtils.showError(ctx, 'webdav.storage_low'.tr());
+    };
     _notificationClickSub = AudioService.notificationClicked.listen((clicked) {
       if (!clicked) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {

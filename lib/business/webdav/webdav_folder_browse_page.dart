@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:echoread/business/events/play_status_event.dart';
 import 'package:echoread/business/player/player.dart';
+import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_book_detail_page.dart';
@@ -156,17 +157,21 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
   /// 给子目录补缓存状态（只读各自的清单文件，不发网络请求、不全盘扫磁盘）。
   /// 目录太多（比如书架根目录几百本）就跳过：状态是锦上添花，不值得拖慢页面。
   Future<void> _refreshFolderCacheChips() async {
+    // 每次列目录都会触发一次：等待清单期间用户可能已经进到别的目录，
+    // 旧目录的结果不能盖到新页面上。
+    final generation = _loadGeneration;
     final folders = [for (final entry in _entries) if (entry.isCollection) entry.hrefPath];
     if (folders.isEmpty || folders.length > 60) return;
     final counts = <String, int>{};
     final complete = <String>{};
     for (final folder in folders) {
       final summary = await WebDavCacheManager.cachedManifestCountOf(folder, scopeKey: _scopeKey);
+      if (!mounted || generation != _loadGeneration) return;
       if (summary == null || summary.cached <= 0) continue;
       counts[folder] = summary.cached;
       if (summary.total != null && summary.cached >= summary.total!) complete.add(folder);
     }
-    if (!mounted) return;
+    if (!mounted || generation != _loadGeneration) return;
     setState(() {
       _cachedCount
         ..clear()
@@ -184,7 +189,7 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
     if (now != null && now.bookPath == _path && now.fileCount == files.length) {
       if (player.processingState != ProcessingState.idle) {
         await WebDavPlayback.seekTo(index);
-        unawaited(player.play());
+        unawaited(PlayerUtils.play());
         // 快速路径和下面的全新载入一样: 点了就播, 播了就进播放页。
         if (mounted) unawaited(Get.to<void>(() => const Player()));
         return;
