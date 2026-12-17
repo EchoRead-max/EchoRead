@@ -87,6 +87,9 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   StreamSubscription<PlayPositionEvent>? _positionSub;
   StreamSubscription<WebDavCacheEvent>? _cacheSub;
   int _loadGeneration = 0;
+
+  /// 元数据保存的代次：简介是异步补的，晚到的旧书简介不能盖到新选择上。
+  int _metaApplyGeneration = 0;
   DateTime _lastProgressRefresh = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
@@ -478,6 +481,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
           if (mounted) setState(() {});
         },
         onCleared: () {
+          // 清掉后，之前还在飞的简介补写要作废，不能把元数据又「补」回来。
+          _metaApplyGeneration++;
           WebDavMetadata.clear(widget.bookPath);
           if (mounted) setState(() => _meta = WebDavMetadata.display(widget.bookPath, widget.bookName));
         },
@@ -487,13 +492,15 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
 
   /// 用户挑好了（或手动填好了、或自动对上了）：先存下来让封面和作者立刻生效，简介另外去取。
   Future<void> _applyMeta(WebDavMeta meta, String? subjectId, {bool quiet = false}) async {
+    final generation = ++_metaApplyGeneration;
     WebDavMetadata.save(widget.bookPath, meta);
     if (mounted) setState(() => _meta = meta);
     if (!quiet) ToastUtils.showSuccess(context, 'webdav.match_saved'.tr());
     if (subjectId == null || subjectId.isEmpty) return;
     // 简介取不到也不影响封面和作者，静默放弃就行。
     final description = await WebDavMetadata.fetchDescription(subjectId);
-    if (description.isEmpty || !mounted) return;
+    // 等简介期间用户又挑了另一本：这份旧简介直接作废。
+    if (description.isEmpty || !mounted || generation != _metaApplyGeneration) return;
     final latest = WebDavMetadata.load(widget.bookPath);
     if (latest == null) return; // 这期间被清掉了
     final updated = latest.copyWith(description: description);

@@ -525,6 +525,39 @@ void main() {
     expect(manifest, contains('m11.mp3'), reason: '结束前的最后一批文件也要落进清单');
   });
 
+  test('删 B 书库的缓存：不能停掉 A 书库同路径正在下的任务', () async {
+    final data = bytes(512 * 1024, 71);
+    dav.files['$book/big.mp3'] = data;
+    dav.chunkSize = 8 * 1024;
+    dav.hold('$book/big.mp3', afterBytes: 32 * 1024);
+    final entry = WebDavEntry.under(book, 'big.mp3', size: data.length);
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entry], manual: true);
+    await dav.held!.future.timeout(const Duration(seconds: 20));
+
+    final configB = WebDavConfig(
+      scheme: WebDavConfig.schemeHttp,
+      host: config.host,
+      port: config.port,
+      rootPath: '/other',
+      username: config.username,
+      password: config.password,
+      rememberPassword: true,
+    );
+    expect(WebDavApi(configB).scopeKey, isNot(WebDavApi(config).scopeKey));
+
+    // 删的是另一个书库的同路径缓存：A 的下载不能被一起取消。
+    expect(await WebDavCacheManager.deleteBook(book, scopeKey: WebDavApi(configB).scopeKey), isTrue);
+    expect(
+      WebDavCacheManager.isDownloading(book, scopeKey: WebDavApi(config).scopeKey),
+      isTrue,
+      reason: 'A 书库的任务还在传',
+    );
+
+    dav.release();
+    await done.future.timeout(const Duration(seconds: 30));
+  });
+
   test('ETag 变了（长度没变）就重下；ETag 没变不重复下载', () async {
     final first = bytes(8 * 1024, 21);
     final second = bytes(8 * 1024, 22);

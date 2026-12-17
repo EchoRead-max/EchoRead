@@ -409,6 +409,11 @@ class WebDavDirCache {
   static final Map<String, List<WebDavEntry>> _entries = {};
   static final Map<String, Future<List<WebDavEntry>>> _inflight = {};
 
+  /// 每个路径的代次 + 全局清空代次：force 刷新/失效/清空之后，旧请求晚到的
+  /// 响应不能把新结果覆盖掉。
+  static final Map<String, int> _generations = {};
+  static int _epoch = 0;
+
   static String _keyOf(WebDavApi api, String path) => '${api.scopeKey}|${WebDavHref.normalize(path)}';
 
   static List<WebDavEntry>? get(WebDavApi api, String path) {
@@ -427,25 +432,41 @@ class WebDavDirCache {
     _entries.remove(key);
     _entries[key] = entries;
     while (_entries.length > _maxEntries) {
-      _entries.remove(_entries.keys.first);
+      final evicted = _entries.keys.first;
+      _entries.remove(evicted);
+      _generations.remove(evicted);
     }
   }
 
   /// 取目录内容，没有缓存才发请求。[force] 为 true 时忽略并清掉旧缓存。
+  ///
+  /// force 不能复用 force 之前挂上去的在途请求：那份请求可能拿的是刷新前的
+  /// 目录，直接复用等于「强制刷新还是旧数据」。旧请求晚到时也不写回缓存。
   static Future<List<WebDavEntry>> list(WebDavApi api, String path, {bool force = false}) async {
     final key = _keyOf(api, path);
-    if (force) _entries.remove(key);
+    if (force) {
+      _generations[key] = (_generations[key] ?? 0) + 1;
+      _entries.remove(key);
+      _inflight.remove(key);
+    }
     final cached = _entries[key];
     if (cached != null) return cached;
     // 书架扫描、详情页、封面加载常常同时要同一个目录：合并成一个请求。
     final pending = _inflight[key];
     if (pending != null) return pending;
+
+    final generation = _generations[key] ?? 0;
+    final epoch = _epoch;
     // 闭包里要跟自己比身份（收尾只撤自己挂的那一个），先落一个引用再赋值。
     Future<List<WebDavEntry>>? self;
     final future = () async {
       try {
         final entries = await api.listDir(path);
-        put(api, path, entries);
+        // 期间被 force/invalidate/clear 过：这份旧结果只能返回给旧调用方，
+        // 绝不能写回缓存。
+        if (epoch == _epoch && generation == (_generations[key] ?? 0)) {
+          put(api, path, entries);
+        }
         return entries;
       } finally {
         // 只撤自己挂上去的那一个：期间如果缓存被整个清过、又有新请求进来，
@@ -458,10 +479,17 @@ class WebDavDirCache {
     return future;
   }
 
-  static void invalidate(WebDavApi api, String path) => _entries.remove(_keyOf(api, path));
+  static void invalidate(WebDavApi api, String path) {
+    final key = _keyOf(api, path);
+    _generations[key] = (_generations[key] ?? 0) + 1;
+    _entries.remove(key);
+    _inflight.remove(key);
+  }
 
   static void clear() {
+    _epoch++;
     _entries.clear();
     _inflight.clear();
+    _generations.clear();
   }
 }

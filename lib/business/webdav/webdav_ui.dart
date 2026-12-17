@@ -573,6 +573,8 @@ class _BookCoverState extends State<BookCover> {
               scraped,
               // 豆瓣这类图床有防盗链，要带 Referer。
               headers: WebDavMetadata.coverHeaders(scraped),
+              // 书架封面按显示尺寸解码，别把大图整张读进内存。
+              cacheWidth: 480,
               fit: BoxFit.cover,
               errorBuilder: (_, _, _) => davCover,
             ),
@@ -899,6 +901,7 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
                       : Image.network(
                           coverUrl,
                           headers: item.artHeaders,
+                          cacheWidth: 176,
                           fit: BoxFit.cover,
                           errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
                         ),

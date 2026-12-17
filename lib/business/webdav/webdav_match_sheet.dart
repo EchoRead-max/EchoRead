@@ -304,6 +304,8 @@ class _WebDavMatchSheetState extends State<WebDavMatchSheet> {
               : Image.network(
                   cover,
                   headers: WebDavMetadata.coverHeaders(cover),
+                  // 48x64 的小缩略图，不按原图解码。
+                  cacheWidth: 192,
                   fit: BoxFit.cover,
                   errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
                 ),

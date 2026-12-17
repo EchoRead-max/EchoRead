@@ -370,7 +370,7 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
     WebDavPrefs.setCacheLimitMb(selected);
     setState(() {});
     // 选完立刻淘汰超出的部分，用户马上能看到效果。
-    await WebDavCacheManager.enforceCacheLimit();
+    await WebDavCacheManager.enforceCacheLimit(force: true);
     if (!mounted) return;
     unawaited(_load());
   }

@@ -175,6 +175,10 @@ class WebDavListenLog {
   /// 不足一秒的零头攒着，下次一起算，免得每次结算都丢半秒。
   static double _carry = 0;
 
+  /// 落盘节流：心跳 30 秒一次，但全量 JSON 写盘没必要这么频繁；
+  /// 暂停、退后台、换书时强制落盘。
+  static DateTime _lastPersistAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   /// 播放器状态变化时调用（[item] 是当前这一集，不是 WebDAV 的书就传 null 也行）。
   static void onPlayerState(bool playing, MediaItem? item) {
     final extras = item?.extras;
@@ -215,6 +219,8 @@ class WebDavListenLog {
   static void flush() {
     if (_seg != null) {
       heartbeat();
+      // 心跳有 5 分钟落盘节流：退后台前强制写一次，别把刚听的时间留在内存里。
+      _persistListen(force: true);
     } else {
       _settle();
     }
@@ -240,7 +246,7 @@ class WebDavListenLog {
     _timer = null;
     if (seg == null || start == null) return;
     final end = now();
-    if (end.isAfter(start)) _addElapsed(start, end, seg.bookPath, seg.bookName);
+    if (end.isAfter(start)) _addElapsed(start, end, seg.bookPath, seg.bookName, forcePersist: true);
   }
 
   static void _ensureTimer() {
@@ -256,7 +262,7 @@ class WebDavListenLog {
   }
 
   /// 把 [from] 到 [to] 这段时间记到对应的日期上；跨了午夜就按午夜分开，各记各的。
-  static void _addElapsed(DateTime from, DateTime to, String bookPath, String bookName) {
+  static void _addElapsed(DateTime from, DateTime to, String bookPath, String bookName, {bool forcePersist = false}) {
     final total = to.difference(from).inMicroseconds / 1e6 + _carry;
     final whole = total.floor();
     if (whole <= 0) {
@@ -275,7 +281,7 @@ class WebDavListenLog {
       if (first > 0) _addSeconds(dayKey(from), bookPath, bookName, first);
       if (whole - first > 0) _addSeconds(dayKey(to), bookPath, bookName, whole - first);
     }
-    _persistListen();
+    _persistListen(force: forcePersist);
     _bump();
   }
 
@@ -498,7 +504,12 @@ class WebDavListenLog {
     return _books = map;
   }
 
-  static void _persistListen() {
+  static void _persistListen({bool force = false}) {
+    final nowTime = now();
+    if (!force && nowTime.difference(_lastPersistAt) < const Duration(minutes: 5)) {
+      return;
+    }
+    _lastPersistAt = nowTime;
     WebDavStore.writeScopedRecord(
       _keyDays,
       jsonEncode({
@@ -532,5 +543,6 @@ class WebDavListenLog {
     _seg = null;
     _segStart = null;
     _carry = 0;
+    _lastPersistAt = DateTime.fromMillisecondsSinceEpoch(0);
   }
 }

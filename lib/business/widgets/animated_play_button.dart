@@ -40,19 +40,23 @@ class _AnimatedPlayButtonState extends State<AnimatedPlayButton> with TickerProv
     _indexStreamSubscription = player.currentIndexStream.listen((index) {
       if (index != null && index < player.sequence.length) {
         final audioSource = player.sequence[index];
-        var mediaItem = audioSource.tag as MediaItem;
-        if (mediaItem.artUri != null) {
+        final tag = audioSource.tag;
+        // 不是 WebDAV 的源可能没带 MediaItem tag：别让一个转型异常打断整个监听。
+        if (tag is MediaItem && tag.artUri != null) {
           if (mounted) {
             setState(() {
               // WebDAV 上的封面要带认证头才取得到。
-              coverArt = Image.network(mediaItem.artUri!.toString(), headers: mediaItem.artHeaders);
+              coverArt = Image.network(tag.artUri!.toString(), headers: tag.artHeaders, cacheWidth: 256);
             });
+            // 封面是这一拍才拿到的：之前按「没有封面」停下的旋转要重新启动。
+            _updateCoverRotationState();
           }
         } else {
           if (mounted) {
             setState(() {
               coverArt = null;
             });
+            _updateCoverRotationState();
           }
         }
       } else {
@@ -60,6 +64,7 @@ class _AnimatedPlayButtonState extends State<AnimatedPlayButton> with TickerProv
           setState(() {
             coverArt = null;
           });
+          _updateCoverRotationState();
         }
       }
     });

@@ -83,6 +83,8 @@ class _PlayerCoverInfoSectionState extends State<PlayerCoverInfoSection>
             coverUrl,
             // WebDAV 上的封面要带认证头才取得到。
             headers: item?.artHeaders,
+            // 播放页封面最大约 400dp：按 900px 解码，高清屏也够用。
+            cacheWidth: 900,
             fit: BoxFit.cover,
             gaplessPlayback: true,
             errorBuilder: (_, _, _) => CoverPlaceholder(label: albumName, iconSize: 76),

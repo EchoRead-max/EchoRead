@@ -1142,11 +1142,19 @@ class WebDavCacheManager {
   ///
   /// 淘汰顺序按最后收听时间（没有进度记录的算最旧），跳过正在播放、正在下载的
   /// 书和旧版无书库身份的目录。返回是否真的删过东西。
-  static Future<bool> enforceCacheLimit() => _enforceCacheLimit();
+  ///
+  /// 全量扫描缓存目录是纯 I/O：任务结束后的自动检查 5 分钟内最多一次；
+  /// 用户刚改上限时传 [force] 立即执行。
+  static Future<bool> enforceCacheLimit({bool force = false}) => _enforceCacheLimit(force: force);
 
-  static Future<bool> _enforceCacheLimit({String? keepPath, String? keepScope}) async {
+  static DateTime _lastLimitCheck = DateTime.fromMillisecondsSinceEpoch(0);
+
+  static Future<bool> _enforceCacheLimit({String? keepPath, String? keepScope, bool force = false}) async {
     final limitMb = WebDavPrefs.cacheLimitMb;
     if (limitMb <= 0) return false;
+    final now = DateTime.now();
+    if (!force && now.difference(_lastLimitCheck) < const Duration(minutes: 5)) return false;
+    _lastLimitCheck = now;
     final limit = limitMb * 1024 * 1024;
     var removed = false;
     try {
@@ -1709,11 +1717,15 @@ class WebDavCacheManager {
   }
 
   /// 等正在传这本书的那个任务真正停下（确认没有谁还在往目录里写）。
-  static Future<void> _awaitActive(String bookPath, {String? dirName}) async {
+  ///
+  /// [scopeKey] 给了就只认那个书库的任务：删 B 的缓存不能把 A 正在下的同路径书
+  /// 一起停掉。
+  static Future<void> _awaitActive(String bookPath, {String? dirName, String? scopeKey}) async {
     final active = _active;
     if (active == null) return;
-    final matches = active.bookPath == bookPath || (dirName != null && bookDirName(active.bookPath) == dirName);
-    if (!matches) return;
+    final matchesPath = active.bookPath == bookPath || (dirName != null && bookDirName(active.bookPath) == dirName);
+    if (!matchesPath) return;
+    if (scopeKey != null && active.scopeKey != scopeKey) return;
     active.abort(_AbortReason.cancelled);
     await active.settled.future.timeout(_abortWait, onTimeout: () {});
   }
@@ -1724,7 +1736,7 @@ class WebDavCacheManager {
   /// 没给（磁盘视角的调用方/测试）把这本书在各处的目录都清掉。
   static Future<bool> deleteBook(String bookPath, {String? scopeKey}) async {
     _dropQueued(bookPath, scopeKey: scopeKey);
-    await _awaitActive(bookPath);
+    await _awaitActive(bookPath, scopeKey: scopeKey);
     _removeProgressFor(bookPath, scopeKey: scopeKey);
     if (scopeKey != null) {
       var ok = await _removeDir(await _bookDir(bookPath, scopeKey: scopeKey));
@@ -1776,7 +1788,7 @@ class WebDavCacheManager {
         .toList()) {
       _dropQueued(job.bookPath, scopeKey: job.scopeKey);
     }
-    await _awaitActive('', dirName: dirName);
+    await _awaitActive('', dirName: dirName, scopeKey: inScope ? scopeName : null);
     return _removeDir(Directory(book.dirPath));
   }
 
@@ -1856,6 +1868,7 @@ class WebDavCacheManager {
     _cacheRootPath = null;
     _eventBus = null;
     _playingKey = null;
+    _lastLimitCheck = DateTime.fromMillisecondsSinceEpoch(0);
     retryDelays = _retryDelays;
   }
 }

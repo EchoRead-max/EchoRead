@@ -227,6 +227,22 @@ class WebDavStore {
   static WebDavConfig? loadConfig() {
     var config = _decodeConfig();
     if (config == null) return null;
+    // 存储里的配置可能来自旧版本或被写坏：用和表单同一套规则再验一遍，
+    // 非法就当作没配置（首屏回配置页），别让 Uri 构造在运行期抛异常。
+    final checked = WebDavConfig.fromInput(
+      scheme: config.scheme,
+      host: config.host,
+      port: config.port > 0 ? '${config.port}' : '',
+      rootPath: config.rootPath,
+      username: config.username,
+      password: config.password,
+      rememberPassword: config.rememberPassword,
+    ).config;
+    if (checked == null) {
+      LogUtils.loge('WEBDAV', 'stored config invalid, ask user to reconfigure');
+      return null;
+    }
+    config = checked;
     if (config.password.isEmpty && config.rememberPassword) {
       final stored = SecureStore.read(SecureStore.webdavPassword);
       if (stored != null && stored.isNotEmpty) {

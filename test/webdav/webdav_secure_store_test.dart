@@ -89,6 +89,31 @@ void main() {
     expect(SecureStore.read(SecureStore.webdavPassword), isNull);
   });
 
+  test('存储里的配置非法时当作未配置，不让 Uri 构造在运行期炸', () async {
+    await SPUtils.prefs?.setString('webdav_config', jsonEncode({
+      'scheme': 'https',
+      'host': 'bad host',
+      'port': 99999,
+      'rootPath': '/dav',
+      'username': 'u',
+      'password': '',
+      'rememberPassword': false,
+    }));
+    expect(WebDavStore.loadConfig(), isNull);
+
+    // 可修正的旧数据：根路径里的点段在加载时规范化，而不是拒绝。
+    await SPUtils.prefs?.setString('webdav_config', jsonEncode({
+      'scheme': 'https',
+      'host': 'example.com',
+      'port': 8443,
+      'rootPath': '/dav/../private',
+      'username': 'u',
+      'password': '',
+      'rememberPassword': false,
+    }));
+    expect(WebDavStore.loadConfig()?.rootPath, '/dav/private');
+  });
+
   test('配置变化会通知（首屏网关据此切换书架/配置页）', () async {
     var notified = 0;
     void listener() => notified++;
