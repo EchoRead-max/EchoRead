@@ -491,6 +491,8 @@ class WebDavCacheManager {
           try {
             final length = await entity.length();
             if (relPath == _manifestName || relPath == _manifestTmpName) continue;
+            // 残片版本 sidecar 不是音频文件，不能算进缓存清单。
+            if (relPath.endsWith(_partMetaSuffix)) continue;
             if (relPath.endsWith(_partSuffix)) {
               partialBytes += length;
             } else {
@@ -539,6 +541,7 @@ class WebDavCacheManager {
           'v': _manifestVersion,
           'bookPath': bookPath,
           'bookName': bookName,
+          'updatedAt': DateTime.now().toIso8601String(),
           // 整本多少个文件：下次启动时凭它判断缓存是不是完整的，完整就不用联网了。
           'total': total,
           'files': files,
@@ -590,6 +593,7 @@ class WebDavCacheManager {
         'at': info['at'],
         'listed': info['listed'] ?? info['listedSize'],
         'etag': info['etag'] ?? '',
+        'lm': info['lm'] ?? '',
       };
     });
     scan.files.forEach((relPath, size) {
@@ -616,14 +620,20 @@ class WebDavCacheManager {
 
   /// 本地这份还是不是服务器上那份。
   ///
-  /// 两边都有 ETag 时以它为准：文件长度没变、内容换了也能认出来；没有 ETag 的
-  /// 服务器退回比列目录时登记的长度。
-  static bool _sameAsListed(Map<String, dynamic>? meta, int? listed, String? etag) {
+  /// 优先比 ETag，其次比 Last-Modified；两者都没有时退回比列目录时登记的长度。
+  /// 只比长度无法发现「长度没变、内容换了」的文件。
+  static bool _sameAsListed(Map<String, dynamic>? meta, WebDavEntry entry) {
     final recordedEtag = meta?['etag'];
-    final currentEtag = etag ?? '';
+    final currentEtag = entry.etag;
     if (recordedEtag is String && recordedEtag.isNotEmpty && currentEtag.isNotEmpty) {
       return recordedEtag == currentEtag;
     }
+    final recordedLm = meta?['lm'];
+    final currentLm = entry.lastModified;
+    if (recordedLm is String && recordedLm.isNotEmpty && currentLm.isNotEmpty) {
+      return recordedLm == currentLm;
+    }
+    final listed = entry.contentLength;
     final recorded = meta?['listed'];
     // 当初没记下服务器报的大小时不比：拿不到大小的服务器不该导致每次都重下。
     if (recorded is! int || listed == null || listed <= 0) return true;
@@ -1395,7 +1405,7 @@ class WebDavCacheManager {
         // 成功后不能再加，否则进度会出现 2/1。
         final wasRecorded = recorded.containsKey(relPath);
         if (wasRecorded &&
-            _sameAsListed(recorded[relPath], entry.contentLength, entry.etag) &&
+            _sameAsListed(recorded[relPath], entry) &&
             await target.exists()) {
           continue;
         }
@@ -1418,6 +1428,7 @@ class WebDavCacheManager {
             'at': DateTime.now().toIso8601String(),
             'listed': entry.contentLength,
             'etag': entry.etag,
+            'lm': entry.lastModified,
           };
           if (!wasRecorded) done++;
           manifestStale = true;
@@ -1497,9 +1508,90 @@ class WebDavCacheManager {
     }
   }
 
+  /// 断点残片的版本信息（sidecar）：记录下载时的 ETag / Last-Modified / 预期大小
+  /// 和进程会话号。跨启动没有版本校验的残片一律不续传，避免拼接不同版本的音频。
+  static const String _partMetaSuffix = '.meta';
+  static final String _sessionId = DateTime.now().microsecondsSinceEpoch.toRadixString(16);
+
+  static File _partMeta(File part) => File('${part.path}$_partMetaSuffix');
+
+  static Future<void> _writePartMeta(File part, WebDavEntry entry, int? expected, {String? session}) async {
+    try {
+      await _partMeta(part).writeAsString(
+        jsonEncode({
+          'v': 1,
+          'session': session ?? _sessionId,
+          'etag': entry.etag,
+          'lm': entry.lastModified,
+          'size': expected ?? 0,
+        }),
+        flush: true,
+      );
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'write part meta failed: $e');
+    }
+  }
+
+  static Future<Map<String, dynamic>?> _readPartMeta(File part) async {
+    try {
+      final file = _partMeta(part);
+      if (!await file.exists()) return null;
+      final decoded = jsonDecode(await file.readAsString());
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : null;
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'read part meta failed: $e');
+      return null;
+    }
+  }
+
+  /// 残片是不是当前服务器版本的。没有版本校验（无 ETag / Last-Modified）时，
+  /// 只允许同一进程内的残片续传；跨启动一律视为版本未知。
+  static bool _partVersionMatches(Map<String, dynamic>? meta, WebDavEntry entry, int? expected) {
+    if (meta == null) return false;
+    final metaSize = meta['size'] is num ? (meta['size'] as num).toInt() : 0;
+    if (expected != null && expected > 0 && metaSize != expected) return false;
+    final metaEtag = meta['etag'] is String ? meta['etag'] as String : '';
+    final metaLm = meta['lm'] is String ? meta['lm'] as String : '';
+    if (entry.etag.isNotEmpty && metaEtag.isNotEmpty) return entry.etag == metaEtag;
+    if (entry.lastModified.isNotEmpty && metaLm.isNotEmpty) return entry.lastModified == metaLm;
+    final session = meta['session'] is String ? meta['session'] as String : '';
+    return session.isNotEmpty && session == _sessionId;
+  }
+
+  static Future<void> _deletePart(File part) async {
+    try {
+      if (await part.exists()) await part.delete();
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'delete part failed: $e');
+    }
+    try {
+      final meta = _partMeta(part);
+      if (await meta.exists()) await meta.delete();
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'delete part meta failed: $e');
+    }
+  }
+
+  /// 测试用：写一份残片版本信息；[session] 可模拟上一次启动。
+  @visibleForTesting
+  static Future<void> seedPartMetaForTesting(File part, WebDavEntry entry, {String? session}) =>
+      _writePartMeta(part, entry, entry.contentLength, session: session);
+
   static Future<void> _promote(File part, File target) async {
-    if (await target.exists()) await target.delete();
-    await part.rename(target.path);
+    try {
+      // iOS/Android：rename 对已存在的目标是原子替换，中途崩溃不会丢旧缓存。
+      await part.rename(target.path);
+    } on FileSystemException {
+      // Windows 等平台目标存在时 rename 会失败：退化为先删后改名。
+      if (await target.exists()) await target.delete();
+      await part.rename(target.path);
+    }
+    try {
+      final meta = _partMeta(part);
+      if (await meta.exists()) await meta.delete();
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'delete part meta after promote failed: $e');
+    }
   }
 
   /// 下载单个文件到 `target.part`，完成后改名为 `target`。
@@ -1525,35 +1617,51 @@ class WebDavCacheManager {
 
     job._abortListeners.add(onAbort);
     try {
+      await target.parent.create(recursive: true);
       var offset = 0;
+      final expectedSize = (expected != null && expected > 0) ? expected : null;
       if (await part.exists()) {
         final length = await part.length();
-        final aligned = length - length % _resumeBlock;
-        if (aligned != length) await _truncate(part, aligned);
-        offset = aligned;
-        // 残片不比目标文件小，说明服务器上的文件换过了，重来。
-        if (expected != null && expected > 0 && offset >= expected) {
-          await part.delete();
-          offset = 0;
+        final meta = await _readPartMeta(part);
+        if (expectedSize != null && length > expectedSize) {
+          // 残片比目标大：旧文件 / 写坏了，不能截断后硬拼。
+          LogUtils.logw('WEBDAV', 'part oversized for ${entry.name}: $length > $expectedSize, restart');
+          await _deletePart(part);
+        } else if (expectedSize != null && length == expectedSize) {
+          if (_partVersionMatches(meta, entry, expectedSize)) {
+            // 上次其实已经下完、只是没来得及改名：版本校验通过后直接转正。
+            await _promote(part, target);
+            return _FileResult.ok;
+          }
+          LogUtils.logw('WEBDAV', 'part size matches but version unknown for ${entry.name}, restart');
+          await _deletePart(part);
+        } else {
+          if (!_partVersionMatches(meta, entry, expectedSize)) {
+            LogUtils.logw('WEBDAV', 'part version unknown/changed for ${entry.name}, restart');
+            await _deletePart(part);
+          } else {
+            final aligned = length - length % _resumeBlock;
+            if (aligned != length) await _truncate(part, aligned);
+            offset = aligned;
+          }
         }
       }
-      // 上次传完但还没来得及改名的情况。
-      if (expected != null && expected > 0 && offset == expected) {
-        await _promote(part, target);
-        return _FileResult.ok;
+      if (offset == 0) {
+        // 新下载 / 重下：先写残片版本信息，后面中断时下次才能确认版本。
+        await _writePartMeta(part, entry, expectedSize);
       }
-      await target.parent.create(recursive: true);
       // 查残片、建目录都是异步的，这期间任务可能已经被取消：没必要再发请求。
       if (streamEnded.isCompleted) return _resultOf(job.abortReason, _FileResult.interrupted);
 
+      final validator = entry.etag.isNotEmpty ? entry.etag : entry.lastModified;
       final http.StreamedResponse response;
       try {
         response = await api.getWithRedirects(
           entry.hrefPath,
           range: offset > 0 ? 'bytes=$offset-' : null,
-          // 服务器支持 ETag 时带上 If-Range：文件换过了就让它回整份（200），
+          // ETag 优先，其次 Last-Modified：文件换过了就让服务器回整份（200），
           // 而不是把新文件的后半段拼到旧残片上。
-          ifRange: offset > 0 && entry.etag.isNotEmpty ? entry.etag : null,
+          ifRange: offset > 0 && validator.isNotEmpty ? validator : null,
         );
       } catch (e) {
         LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} failed: $e');
@@ -1565,7 +1673,7 @@ class WebDavCacheManager {
         // 416 = 残片和服务器文件对不上（收完了没转正、或服务器上文件变短了）：
         // 扔掉残片从头再来一次，不是这个文件真拿不到。
         if (response.statusCode == 416 && !retriedAfterReset) {
-          if (await part.exists()) await part.delete();
+          await _deletePart(part);
           LogUtils.log('WEBDAV', 'range 416, restart ${entry.name} from scratch');
           return await _downloadFile(api, job, entry, target, retriedAfterReset: true);
         }
@@ -1584,19 +1692,22 @@ class WebDavCacheManager {
         // 盲拼到残片上就是一个长度正确、内容损坏的文件。
         final rangeHeader = response.headers['content-range'];
         final range = rangeHeader == null ? null : _parseContentRange(rangeHeader);
+        final total = range?.$3;
+        // 起点必须对上；总长已知时必须和目录一致。`*` 总长不能作为完整证据，
+        // 但允许继续收——最终是否转正由 expected / 正文长度再判一次。
         final trusted = range != null &&
             range.$1 == offset &&
-            (expected == null || expected <= 0 || range.$3 == expected);
+            (total == null || expected == null || expected <= 0 || total == expected);
         if (!trusted) {
           LogUtils.logw('WEBDAV', 'GET ${entry.hrefPath} bad content-range "$rangeHeader", restart from scratch');
           WebDavApi.closeBody(response);
           if (!retriedAfterReset) {
-            if (await part.exists()) await part.delete();
+            await _deletePart(part);
             return await _downloadFile(api, job, entry, target, retriedAfterReset: true);
           }
           return _FileResult.failed;
         }
-        rangeTotal = range.$3;
+        rangeTotal = total;
       }
       // 等响应头的这段时间里任务被取消了：此刻「流已结束」的标记早已置位，而订阅还没
       // 建起来（取消时没东西可停）。再往下监听的话，收尾会立刻关掉句柄，数据却还在
@@ -1665,7 +1776,7 @@ class WebDavCacheManager {
 
       final size = await part.length();
       if (size == 0) {
-        await part.delete();
+        await _deletePart(part);
         return _FileResult.failed;
       }
       // 206 允许服务器只回请求范围的子集：没下到 Content-Range 声明的文件末尾
@@ -1674,15 +1785,26 @@ class WebDavCacheManager {
         LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} incomplete: got $size, range total $rangeTotal');
         return _FileResult.interrupted;
       }
-      if (expected != null && expected > 0 && size != expected) {
+      // `Content-Range: .../*` 没有总长，又没有目录大小：无法证明文件完整。
+      if (response.statusCode == 206 && rangeTotal == null && expectedSize == null) {
+        LogUtils.logw('WEBDAV', 'GET ${entry.hrefPath} 206 without total; cannot verify completeness');
+        return _FileResult.interrupted;
+      }
+      if (expectedSize != null && size != expectedSize) {
+        if (response.statusCode == 206) {
+          // 断点拼出来的长度和目录/服务器文件对不上：不能转正。
+          LogUtils.logw('WEBDAV', 'GET ${entry.hrefPath} 206 size $size != expected $expectedSize, keep part');
+          if (size > expectedSize) await _deletePart(part);
+          return _FileResult.interrupted;
+        }
         if (declared == null) {
           // 正文没报长度、又和列目录时登记的大小对不上：没法确认传完没有。
-          LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} size mismatch: got $size, expected $expected');
-          if (size > expected) await part.delete();
+          LogUtils.loge('WEBDAV', 'GET ${entry.hrefPath} size mismatch: got $size, expected $expectedSize');
+          if (size > expectedSize) await _deletePart(part);
           return _FileResult.failed;
         }
-        // 正文按它自己声明的长度收全了，只是和列目录时登记的不一样：以正文为准。
-        LogUtils.logw('WEBDAV', 'GET ${entry.hrefPath} size $size differs from listed $expected');
+        // 200 整份：正文按它自己声明的长度收全了，只是和列目录时登记的不一样：以正文为准。
+        LogUtils.logw('WEBDAV', 'GET ${entry.hrefPath} size $size differs from listed $expectedSize');
       }
       await _promote(part, target);
       return _FileResult.ok;

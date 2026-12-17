@@ -78,8 +78,17 @@ class DoubanApi {
   };
 
   /// 豆瓣图床的图片要带 Referer；别的来源（喜马拉雅等）不带头，原样加载。
-  static Map<String, String>? headersForCover(String url) =>
-      url.contains('doubanio.com') ? coverHeaders : null;
+  ///
+  /// 按 host 精确匹配，不能用子串：`doubanio.com.evil.com`、
+  /// `https://evil.com/?doubanio.com` 这类地址不能拿到豆瓣 Referer。
+  /// 非 HTTPS 图片也不带，避免明文请求里泄露来源。
+  static Map<String, String>? headersForCover(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme.toLowerCase() != 'https') return null;
+    final host = uri.host.toLowerCase();
+    if (host == 'doubanio.com' || host.endsWith('.doubanio.com')) return coverHeaders;
+    return null;
+  }
 
   /// 按关键词搜图书。完全同名的排在最前面，最多返回 [limit] 条。
   static Future<List<DoubanBook>> search(String keyword, {http.Client? client, int limit = 8}) async {

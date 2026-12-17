@@ -48,11 +48,14 @@ class SecureStore {
   }
 
   static Future<bool> delete(String key) async {
-    _cache.remove(key);
+    // 先删持久层再删内存缓存：持久层失败必须如实返回 false，不能报告「已清除」。
+    // 内存缓存无论如何都清掉，避免本次运行继续使用这份凭据。
     try {
       await _storage.delete(key: key);
+      _cache.remove(key);
       return true;
     } catch (e) {
+      _cache.remove(key);
       LogUtils.loge('SECURE', 'delete $key failed: $e');
       return false;
     }

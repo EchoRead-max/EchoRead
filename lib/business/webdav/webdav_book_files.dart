@@ -94,8 +94,56 @@ class WebDavBookPlaylist {
 
   bool get isEmpty => files.isEmpty;
 
+  /// 清单是否可信地完整：没截断、没列失败的目录、文件路径没有重复。
+  ///
+  /// 这个值由遍历结果统一计算，调用方不能自己「声明完整」——离线子集、截断
+  /// 列表、服务器返回重复条目都必须判为不完整。
+  bool get complete {
+    if (truncated || failedFolders > 0) return false;
+    if (files.any((file) => file.hrefPath.isEmpty)) return false;
+    final paths = <String>{};
+    for (final file in files) {
+      if (!paths.add(file.hrefPath)) return false;
+    }
+    return true;
+  }
+
   /// 书目录里没有直接的音频、是从子文件夹展开出来的。
   bool get isMultiFolder => groups.any((group) => group.title.isNotEmpty);
+}
+
+/// 部分清单升级为完整清单的决策。
+enum PartialUpgrade {
+  /// 新清单不能安全升级（缺集、路径对不上、有重复）。
+  none,
+
+  /// 新旧清单是同一组文件：可以只把 partial 标记清掉。
+  markComplete,
+
+  /// 新清单是旧清单的超集：需要用新清单重新载入播放器。
+  reload,
+}
+
+/// 比较当前部分清单和服务器返回的完整清单，决定怎么升级。
+///
+/// 必须比较实际相对路径，不能只比 `files.length`：同样长度但换了集数的列表
+/// 不能当成完整书，否则「听完」判定和自动缓存都会失真。
+PartialUpgrade decidePartialUpgrade({
+  required List<WebDavEntry> current,
+  required List<WebDavEntry> next,
+  required String bookPath,
+}) {
+  if (current.isEmpty || next.isEmpty) return PartialUpgrade.none;
+  final currentPaths = <String>{};
+  for (final file in current) {
+    if (!currentPaths.add(file.relPathUnder(bookPath))) return PartialUpgrade.none;
+  }
+  final nextPaths = <String>{};
+  for (final file in next) {
+    if (!nextPaths.add(file.relPathUnder(bookPath))) return PartialUpgrade.none;
+  }
+  if (!nextPaths.containsAll(currentPaths)) return PartialUpgrade.none;
+  return nextPaths.length == currentPaths.length ? PartialUpgrade.markComplete : PartialUpgrade.reload;
 }
 
 /// 生成一本书的播放列表。

@@ -286,6 +286,102 @@ void main() {
     expect(playlist.failedFolders, 0);
     final offline = orderRelPaths(playlist.files.map((e) => e.relPathUnder(book)));
     expect(offline, relPaths(playlist));
+
+    // 同一棵目录树再扫一遍（服务器返回顺序仍然相反）：结果必须逐项一致。
+    final again = await buildWebDavPlaylist(
+      list: counted,
+      bookPath: book,
+      topEntries: [for (var a = 1; a <= 6; a++) dir('A$a')],
+      ios: true,
+      concurrency: 3,
+      maxFolders: 400,
+    );
+    expect(relPaths(again), relPaths(playlist));
+    expect(again.groups.map((g) => '${g.title}:${g.startIndex}+${g.count}'),
+        playlist.groups.map((g) => '${g.title}:${g.startIndex}+${g.count}'));
+  });
+
+  test('complete：截断、列目录失败、重复路径都不算完整', () async {
+    server['$book/A'] = [dirAt('A', 'B')];
+    server['$book/A/B'] = [file('01.mp3', 'A/B')];
+    final truncated = await buildWebDavPlaylist(
+      list: list,
+      bookPath: book,
+      topEntries: [dir('A')],
+      ios: true,
+      maxDepth: 1,
+    );
+    expect(truncated.truncated, isTrue);
+    expect(truncated.complete, isFalse);
+
+    final failed = await buildWebDavPlaylist(
+      list: list,
+      bookPath: book,
+      topEntries: [dir('missing')],
+      ios: true,
+    );
+    expect(failed.failedFolders, 1);
+    expect(failed.complete, isFalse);
+
+    final normal = await buildWebDavPlaylist(
+      list: list,
+      bookPath: book,
+      topEntries: [file('01.mp3')],
+      ios: true,
+    );
+    expect(normal.complete, isTrue);
+
+    final duplicate = WebDavBookPlaylist(
+      files: [file('01.mp3'), file('01.mp3')],
+      groups: const [],
+    );
+    expect(duplicate.complete, isFalse, reason: '重复路径说明服务器/遍历有问题');
+  });
+
+  test('decidePartialUpgrade：按实际路径比较，不看长度', () {
+    final a = file('a.mp3');
+    final b = file('b.mp3');
+    final c = file('c.mp3');
+
+    expect(
+      decidePartialUpgrade(current: [a, b], next: [a, b], bookPath: book),
+      PartialUpgrade.markComplete,
+    );
+    expect(
+      decidePartialUpgrade(current: [a, b], next: [a, b, c], bookPath: book),
+      PartialUpgrade.reload,
+    );
+    expect(
+      decidePartialUpgrade(current: [a, b], next: [a, c], bookPath: book),
+      PartialUpgrade.none,
+      reason: '同样长度但换了集数，不能当完整书',
+    );
+    expect(
+      decidePartialUpgrade(current: [a, b], next: [a], bookPath: book),
+      PartialUpgrade.none,
+    );
+    expect(
+      decidePartialUpgrade(current: [a, a], next: [a], bookPath: book),
+      PartialUpgrade.none,
+      reason: '当前队列有重复路径，不能升级',
+    );
+  });
+
+  test('1000 集：自然排序连续、无重复、离线顺序一致', () async {
+    final top = [for (var i = 1; i <= 1000; i++) file('第$i回.mp3')];
+    final playlist = await buildWebDavPlaylist(
+      list: list,
+      bookPath: book,
+      topEntries: top.reversed.toList(),
+      ios: true,
+    );
+    expect(playlist.files, hasLength(1000));
+    expect(playlist.files.first.name, '第1回.mp3');
+    expect(playlist.files.last.name, '第1000回.mp3');
+    final rels = relPaths(playlist);
+    expect(rels.toSet(), hasLength(1000), reason: '不能有重复集');
+    expect(orderRelPaths(rels), rels, reason: '离线重建顺序必须一致');
+    expect(playlist.complete, isTrue);
   });
 
   test('compareNames：同一切片不论输入顺序结果都一样', () {

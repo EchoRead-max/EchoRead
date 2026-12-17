@@ -35,6 +35,28 @@ void main(List<String> args) {
     failed = true;
   }
 
+  // 同一个 key 在两种语言里的占位符必须一致：中文用 {n}、英文写成 {count}
+  // 会让 easy_localization 运行时拿到 null。
+  final placeholderMismatch = <String>[];
+  for (final key in zh.keys) {
+    final enValue = en[key];
+    if (enValue == null) continue;
+    final zhSet = _placeholders(zh[key]!);
+    final enSet = _placeholders(enValue);
+    if (!_sameSet(zhSet, enSet)) {
+      final zhList = zhSet.toList()..sort();
+      final enList = enSet.toList()..sort();
+      placeholderMismatch.add('$key zh=$zhList en=$enList');
+    }
+  }
+  if (placeholderMismatch.isNotEmpty) {
+    stderr.writeln('placeholder mismatch (${placeholderMismatch.length}):');
+    for (final item in placeholderMismatch) {
+      stderr.writeln('  $item');
+    }
+    failed = true;
+  }
+
   // 代码字面量引用：'a.b.c'.tr（含 .tr() / .tr(namedArgs:) 变体）；动态拼接无法静态检查，不在范围。
   final refPattern = RegExp("'([a-zA-Z0-9_]+(?:\\.[a-zA-Z0-9_]+)+)'\\.tr");
   final refs = <String>{};
@@ -60,6 +82,11 @@ void main(List<String> args) {
     stdout.writeln('i18n check OK');
   }
 }
+
+Set<String> _placeholders(String text) =>
+    RegExp(r'\{([A-Za-z0-9_]+)\}').allMatches(text).map((match) => match.group(1)!).toSet();
+
+bool _sameSet(Set<String> a, Set<String> b) => a.length == b.length && a.containsAll(b);
 
 /// 读取翻译 JSON 并按 easy_localization 的嵌套结构扁平化为 'a.b.c' -> value。
 Map<String, String> _loadKeys(String path) {

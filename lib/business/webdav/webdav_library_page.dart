@@ -551,7 +551,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       final playlist =
           await WebDavPlayback.listBookPlaylist(config, book.path).timeout(WebDavPlayback.listBookTimeout);
       // 目录太深/太多时清单不完整：缓存整本会把缺的章节当成「已全部缓存」。
-      if (playlist.truncated) {
+      if (!playlist.complete) {
         if (mounted) ToastUtils.showError(context, 'webdav.folders_truncated'.tr());
         return;
       }

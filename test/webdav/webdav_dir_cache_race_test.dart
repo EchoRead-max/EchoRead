@@ -81,4 +81,14 @@ void main() {
     await first;
     expect(WebDavDirCache.get(api, path), isNull);
   });
+
+  test('目录缓存过期后不再返回旧数据', () {
+    final api = _ControlledApi(config());
+    WebDavDirCache.put(api, path, [file('old.mp3')]);
+    expect(WebDavDirCache.get(api, path), isNotNull);
+
+    WebDavDirCache.ttl = Duration.zero;
+    addTearDown(() => WebDavDirCache.ttl = const Duration(minutes: 10));
+    expect(WebDavDirCache.get(api, path), isNull, reason: '过期后必须重新拉取，不能一直看旧书单');
+  });
 }

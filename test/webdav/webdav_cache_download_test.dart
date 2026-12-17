@@ -47,6 +47,13 @@ void main() {
 
   Future<Directory> bookDir() async => (await WebDavCacheManager.existingBookDir(book))!;
 
+  /// 这本书在当前书库下的缓存目录（下载开始前也能拿到，用于预置残片）。
+  Future<Directory> scopedDir() async => Directory(
+        '${(await WebDavCacheManager.cacheRoot()).path}'
+        '${Platform.pathSeparator}${WebDavApi(config).scopeKey}'
+        '${Platform.pathSeparator}${WebDavCacheManager.bookDirName(book)}',
+      );
+
   /// 等某个书的「任务结束」事件。要在触发下载**之前**调用，免得错过。
   Completer<WebDavCacheEvent> nextFinished(String bookPath) {
     final completer = Completer<WebDavCacheEvent>();
@@ -558,6 +565,149 @@ void main() {
     await done.future.timeout(const Duration(seconds: 30));
   });
 
+  test('残片比目标大：删掉残片并完整重下', () async {
+    final data = bytes(300 * 1024, 81);
+    dav.files['$book/a.mp3'] = data;
+    final dir = await scopedDir();
+    await dir.create(recursive: true);
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part');
+    await part.writeAsBytes(bytes(400 * 1024, 82));
+    final entry = WebDavEntry.under(book, 'a.mp3', size: data.length);
+    await WebDavCacheManager.seedPartMetaForTesting(part, entry);
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entry], manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+
+    expect(event.done, 1);
+    final requests = dav.requests.where((line) => line.contains('a.mp3')).toList();
+    expect(requests, hasLength(1));
+    expect(requests.single.contains('range'), isFalse, reason: '残片不可用，必须完整重下');
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+  });
+
+  test('残片正好等于预期大小且版本匹配：直接转正，不发请求', () async {
+    final data = bytes(300 * 1024, 83);
+    dav.files['$book/a.mp3'] = data;
+    final dir = await scopedDir();
+    await dir.create(recursive: true);
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part');
+    await part.writeAsBytes(data);
+    final entry = WebDavEntry.under(book, 'a.mp3', size: data.length);
+    await WebDavCacheManager.seedPartMetaForTesting(part, entry);
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entry], manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+
+    expect(event.done, 1);
+    expect(dav.requests, isEmpty, reason: '已经收完的残片不需要再请求');
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+    expect(await part.exists(), isFalse);
+    expect(await File('${part.path}.meta').exists(), isFalse);
+  });
+
+  test('残片版本和服务器不一致：丢弃残片完整重下', () async {
+    final data = bytes(300 * 1024, 84);
+    dav.files['$book/a.mp3'] = data;
+    final dir = await scopedDir();
+    await dir.create(recursive: true);
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part');
+    await part.writeAsBytes(data.sublist(0, 256 * 1024));
+    await WebDavCacheManager.seedPartMetaForTesting(
+      part,
+      WebDavEntry.under(book, 'a.mp3', size: data.length, etag: '"old"'),
+    );
+    final entry = WebDavEntry.under(book, 'a.mp3', size: data.length, etag: '"new"');
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entry], manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+
+    expect(event.done, 1);
+    final requests = dav.requests.where((line) => line.contains('a.mp3')).toList();
+    expect(requests, hasLength(1));
+    expect(requests.single.contains('range'), isFalse, reason: '版本不一致时不能拼残片');
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+  });
+
+  test('没有 ETag/Last-Modified：上一次启动的残片不续传', () async {
+    final data = bytes(400 * 1024, 85);
+    dav.files['$book/a.mp3'] = data;
+    final dir = await scopedDir();
+    await dir.create(recursive: true);
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part');
+    await part.writeAsBytes(data.sublist(0, 256 * 1024));
+    final entry = WebDavEntry.under(book, 'a.mp3', size: data.length);
+    await WebDavCacheManager.seedPartMetaForTesting(part, entry, session: 'previous-launch');
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entry], manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+
+    expect(event.done, 1);
+    final requests = dav.requests.where((line) => line.contains('a.mp3')).toList();
+    expect(requests, hasLength(1));
+    expect(requests.single.contains('range'), isFalse, reason: '跨启动且无版本校验，不能续传');
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+  });
+
+  test('206 总长度 *：目录大小已知且最终长度一致时允许转正', () async {
+    final data = bytes(400 * 1024, 86);
+    dav.files['$book/a.mp3'] = data;
+    dav.hideRangeTotal = true;
+    final dir = await scopedDir();
+    await dir.create(recursive: true);
+    final part = File('${WebDavCacheManager.localFilePath(dir, 'a.mp3')}.part');
+    await part.writeAsBytes(data.sublist(0, 256 * 1024));
+    final entry = WebDavEntry.under(book, 'a.mp3', size: data.length);
+    await WebDavCacheManager.seedPartMetaForTesting(part, entry);
+
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entry], manual: true);
+    final event = await done.future.timeout(const Duration(seconds: 30));
+
+    expect(event.done, 1);
+    final requests = dav.requests.where((line) => line.contains('a.mp3')).toList();
+    expect(requests.single, contains('bytes=${256 * 1024}-'));
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'a.mp3')).readAsBytes(), data);
+  });
+
+  test('没有 ETag 时用 Last-Modified 判断变化：变了重下，没变不重复下', () async {
+    final first = bytes(4 * 1024, 91);
+    final second = bytes(4 * 1024, 92);
+    dav.files['$book/lm.mp3'] = first;
+    final v1 = WebDavEntry.under(
+      book,
+      'lm.mp3',
+      size: first.length,
+      lastModified: 'Mon, 01 Jan 2026 00:00:00 GMT',
+    );
+    var done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [v1], manual: true);
+    await done.future.timeout(const Duration(seconds: 30));
+
+    dav.files['$book/lm.mp3'] = second;
+    final v2 = WebDavEntry.under(
+      book,
+      'lm.mp3',
+      size: first.length,
+      lastModified: 'Tue, 02 Jan 2026 00:00:00 GMT',
+    );
+    done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [v2], manual: true);
+    await done.future.timeout(const Duration(seconds: 30));
+
+    expect(dav.requests.where((line) => line.contains('lm.mp3')), hasLength(2), reason: 'Last-Modified 变了要重下');
+    final dir = await bookDir();
+    expect(await File(WebDavCacheManager.localFilePath(dir, 'lm.mp3')).readAsBytes(), second);
+
+    done = nextFinished(book);
+    WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [v2], manual: true);
+    await done.future.timeout(const Duration(seconds: 30));
+    expect(dav.requests.where((line) => line.contains('lm.mp3')), hasLength(2), reason: '同一版本不重复下载');
+  });
+
   test('ETag 变了（长度没变）就重下；ETag 没变不重复下载', () async {
     final first = bytes(8 * 1024, 21);
     final second = bytes(8 * 1024, 22);
@@ -585,6 +735,29 @@ void main() {
     WebDavCacheManager.downloadBook(config: config, bookPath: book, bookName: 'book', files: [entryV2], manual: true);
     await done.future.timeout(const Duration(seconds: 30));
     expect(dav.requests.where((line) => line.contains('a.mp3')), hasLength(2), reason: '同一份文件不重复下载');
+  });
+
+  test('429 限流 / 408 超时按可重试处理，不立即算文件失败', () async {
+    for (final code in [429, 408]) {
+      final name = 'r$code.mp3';
+      dav.files['$book/$name'] = bytes(1024, code);
+      dav.status['$book/$name'] = code;
+      final done = nextFinished(book);
+      WebDavCacheManager.downloadBook(
+        config: config,
+        bookPath: book,
+        bookName: 'book',
+        files: [WebDavEntry.under(book, name, size: 1024)],
+        manual: true,
+      );
+      final event = await done.future.timeout(const Duration(seconds: 30));
+      expect(event.done, 0);
+      expect(
+        dav.requests.where((line) => line.contains(name)),
+        hasLength(5),
+        reason: '$code 应走退避重试，而不是一次就放弃',
+      );
+    }
   });
 
   test('服务器一直 5xx：隔一会儿重试，用完次数就停下，不无限重试', () async {
@@ -652,6 +825,10 @@ void main() {
     final part = File('${WebDavCacheManager.localFilePath(dir, 'CD2/01.mp3')}.part');
     await part.parent.create(recursive: true);
     await part.writeAsBytes(data.sublist(0, 256 * 1024));
+    await WebDavCacheManager.seedPartMetaForTesting(
+      part,
+      WebDavEntry.under(book, 'CD2/01.mp3', size: data.length),
+    );
     dav.lieAboutRangeStart = true;
 
     final done = nextFinished(book);
@@ -751,6 +928,9 @@ class _FakeDav {
   /// 把 206 响应的 Content-Range 起点谎报成 0（数据还是按真实 offset 发的）。
   bool lieAboutRangeStart = false;
 
+  /// 把 206 的 Content-Range 总长写成 *（模拟不给总长的服务器）。
+  bool hideRangeTotal = false;
+
   String? _holdPath;
   int _holdAfter = 0;
   Completer<void>? held;
@@ -824,7 +1004,9 @@ class _FakeDav {
         HttpHeaders.contentRangeHeader,
         lieAboutRangeStart
             ? 'bytes 0-${bytes.length - 1}/${bytes.length}'
-            : 'bytes $offset-${bytes.length - 1}/${bytes.length}',
+            : hideRangeTotal
+                ? 'bytes $offset-${bytes.length - 1}/*'
+                : 'bytes $offset-${bytes.length - 1}/${bytes.length}',
       );
     }
     if (_holdHeaders) {

@@ -56,6 +56,33 @@ void main() {
     expect(SecureStore.read(SecureStore.webdavPassword), isNull);
   });
 
+  test('断开连接：钥匙串删除失败要如实返回 false，但配置仍然清掉', () async {
+    await WebDavStore.saveConfig(config(password: 'x'));
+    const channel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async => null);
+    });
+
+    final cleared = await WebDavStore.clearConfig();
+    expect(cleared, isFalse, reason: '持久层删除失败不能报告成功');
+    expect(WebDavStore.loadConfig(), isNull, reason: '配置仍然要断开');
+  });
+
+  test('关掉记住密码但旧密码清不掉：saveConfig 要标记清理失败', () async {
+    await WebDavStore.saveConfig(config(password: 'old-pw', remember: true));
+    const channel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async => null);
+    });
+
+    await WebDavStore.saveConfig(config(password: '', remember: false));
+    expect(WebDavStore.lastCredentialCleanupFailed, isTrue);
+  });
+
   test('旧版本明文配置自动迁移：密码进安全存储、JSON 清空', () async {
     final legacy = jsonEncode({
       'scheme': 'https',

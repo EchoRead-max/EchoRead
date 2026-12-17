@@ -242,12 +242,17 @@ class WebDavEntry {
   /// 断点续传和「缓存还是不是服务器上那份」都靠它判断。
   final String etag;
 
+  /// 服务器给的最后修改时间（HTTP-date）。没有 ETag 的服务器用它在续传前
+  /// 做版本校验 / If-Range。
+  final String lastModified;
+
   const WebDavEntry({
     required this.hrefPath,
     required this.name,
     required this.isCollection,
     this.contentLength,
     this.etag = '',
+    this.lastModified = '',
   });
 
   /// 缓存清单等处的持久化形态。
@@ -257,6 +262,7 @@ class WebDavEntry {
         'dir': isCollection,
         'size': contentLength,
         'etag': etag,
+        'lm': lastModified,
       };
 
   factory WebDavEntry.fromJson(Map<String, dynamic> json) => WebDavEntry(
@@ -265,10 +271,17 @@ class WebDavEntry {
         isCollection: json['dir'] == true,
         contentLength: json['size'] is int ? json['size'] as int : null,
         etag: (json['etag'] ?? '') as String,
+        lastModified: (json['lm'] ?? '') as String,
       );
 
   /// 仅供缓存清单重建使用：路径未知时按书目录 + 相对路径拼出。
-  factory WebDavEntry.under(String dirPath, String relPath, {int? size, String etag = ''}) {
+  factory WebDavEntry.under(
+    String dirPath,
+    String relPath, {
+    int? size,
+    String etag = '',
+    String lastModified = '',
+  }) {
     final base = dirPath == '/' ? '' : dirPath;
     return WebDavEntry(
       hrefPath: '$base/$relPath',
@@ -276,6 +289,7 @@ class WebDavEntry {
       isCollection: false,
       contentLength: size,
       etag: etag,
+      lastModified: lastModified,
     );
   }
 

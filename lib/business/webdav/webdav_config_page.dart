@@ -131,6 +131,9 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
     if (!stored) {
       // 密码没进钥匙串：本次运行还能用，但重启后要重输，不能显示「已保存」。
       ToastUtils.showError(context, 'webdav.password_not_stored'.tr());
+    } else if (WebDavStore.lastCredentialCleanupFailed) {
+      // 配置保存了，但旧密码没能从安全存储里删掉：如实提示，不显示「已保存」。
+      ToastUtils.showError(context, 'webdav.credential_clear_failed'.tr());
     } else {
       ToastUtils.showSuccess(context, 'webdav.saved'.tr());
     }
@@ -150,8 +153,12 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
     if (confirmed != true || !mounted) return;
     WebDavDirCache.clear();
     WebDavStore.clearShelf();
-    await WebDavStore.clearConfig();
+    final credentialsCleared = await WebDavStore.clearConfig();
     if (!mounted) return;
+    if (!credentialsCleared) {
+      // 配置已经删掉，但钥匙串/Keystore 里的旧密码可能还在：必须如实提示。
+      ToastUtils.showError(context, 'webdav.disconnect_credential_failed'.tr());
+    }
     if (Navigator.of(context).canPop()) Navigator.of(context).pop(false);
   }
 

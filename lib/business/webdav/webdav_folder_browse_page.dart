@@ -223,6 +223,11 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
       final playlist = await WebDavPlayback.listBookPlaylist(widget.config, folder.hrefPath);
       final files = playlist.files;
       if (!mounted) return;
+      // 截断/列目录失败/重复路径的清单不能按「整本」缓存，否则会少集。
+      if (!playlist.complete) {
+        ToastUtils.showError(context, 'webdav.folders_truncated'.tr());
+        return;
+      }
       if (files.isEmpty) {
         ToastUtils.showError(context, 'webdav.no_audio'.tr());
         return;

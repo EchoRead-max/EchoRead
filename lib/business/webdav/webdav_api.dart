@@ -357,12 +357,14 @@ class WebDavApi {
       }
       final lengthText = _descendant(node, 'getcontentlength')?.innerText.trim();
       final etagText = _descendant(node, 'getetag')?.innerText.trim();
+      final modifiedText = _descendant(node, 'getlastmodified')?.innerText.trim();
       entries.add(WebDavEntry(
         hrefPath: path,
         name: WebDavHref.nameOf(path),
         isCollection: node.descendants.any((d) => d is XmlElement && d.name.local == 'collection'),
         contentLength: lengthText == null ? null : int.tryParse(lengthText),
         etag: etagText ?? '',
+        lastModified: modifiedText ?? '',
       ));
     }
     entries.sort(compareEntries);
@@ -408,6 +410,12 @@ class WebDavDirCache {
   /// 谁的目录也不会喂给谁。
   static final Map<String, List<WebDavEntry>> _entries = {};
   static final Map<String, Future<List<WebDavEntry>>> _inflight = {};
+  static final Map<String, DateTime> _cachedAt = {};
+
+  /// 目录缓存有效期：太久不刷新会让用户一直看到旧书单（服务器新增/删除的集
+  /// 看不到）；过期后下次访问自动重新 PROPFIND。
+  @visibleForTesting
+  static Duration ttl = const Duration(minutes: 10);
 
   /// 每个路径的代次 + 全局清空代次：force 刷新/失效/清空之后，旧请求晚到的
   /// 响应不能把新结果覆盖掉。
@@ -420,6 +428,12 @@ class WebDavDirCache {
     final key = _keyOf(api, path);
     final cached = _entries[key];
     if (cached == null) return null;
+    final cachedAt = _cachedAt[key];
+    if (cachedAt == null || DateTime.now().difference(cachedAt) >= ttl) {
+      _entries.remove(key);
+      _cachedAt.remove(key);
+      return null;
+    }
     // 访问即续期（LRU）：书架一轮扫描会灌进来几百本，按插入序驱逐的话，
     // 正在听/常听的书会被挤出去，每次换书都得冷启动重新 PROPFIND。
     _entries.remove(key);
@@ -431,10 +445,12 @@ class WebDavDirCache {
     final key = _keyOf(api, path);
     _entries.remove(key);
     _entries[key] = entries;
+    _cachedAt[key] = DateTime.now();
     while (_entries.length > _maxEntries) {
       final evicted = _entries.keys.first;
       _entries.remove(evicted);
       _generations.remove(evicted);
+      _cachedAt.remove(evicted);
     }
   }
 
@@ -449,7 +465,7 @@ class WebDavDirCache {
       _entries.remove(key);
       _inflight.remove(key);
     }
-    final cached = _entries[key];
+    final cached = get(api, path);
     if (cached != null) return cached;
     // 书架扫描、详情页、封面加载常常同时要同一个目录：合并成一个请求。
     final pending = _inflight[key];
@@ -484,6 +500,7 @@ class WebDavDirCache {
     _generations[key] = (_generations[key] ?? 0) + 1;
     _entries.remove(key);
     _inflight.remove(key);
+    _cachedAt.remove(key);
   }
 
   static void clear() {
@@ -491,5 +508,6 @@ class WebDavDirCache {
     _entries.clear();
     _inflight.clear();
     _generations.clear();
+    _cachedAt.clear();
   }
 }

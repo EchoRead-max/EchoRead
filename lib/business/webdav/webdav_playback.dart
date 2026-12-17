@@ -337,7 +337,9 @@ class WebDavPlayback {
           seekSeconds: seekSeconds,
           autoPlay: autoPlay,
           resume: resume,
-          partialList: false,
+          // 当前队列本来就是部分清单时，重载后仍然是部分清单：不能因为「重新
+          // 载入」就把它当完整书，否则听完判定/自动缓存都会失真。
+          partialList: _partial,
           generation: _generation,
         ));
     return result == WebDavPlayResult.ok;
@@ -378,9 +380,9 @@ class WebDavPlayback {
     if (plan.useCache) return (files: cached, partial: plan.partial, cachedCount: cached.length);
     try {
       final playlist = await listBookPlaylist(config, bookPath).timeout(_listTimeout);
-      // 目录展开超限的书清单被截断（truncated）：照常续播，但要按部分列表
+      // 目录展开超限/列目录失败的书清单不完整：照常续播，但要按部分列表
       // 传下去，不能当整本书——听完判定/自动缓存都会失真。
-      return (files: playlist.files, partial: playlist.truncated, cachedCount: cached.length);
+      return (files: playlist.files, partial: !playlist.complete, cachedCount: cached.length);
     } catch (e) {
       LogUtils.loge('WEBDAV', 'list for resume failed, fall back to cache: $e');
       // 本地一份缓存都没有时（第一次听/换的新书），回退只会给出空清单，
@@ -872,15 +874,24 @@ class WebDavPlayback {
     final bookPath = extras['webdavBookPath'] as String? ?? '';
     if (config == null || bookPath.isEmpty) return;
     final generation = _generation;
-    final List<WebDavEntry> files;
+    final book_files.WebDavBookPlaylist playlist;
     try {
-      files = await listBookFiles(config, bookPath).timeout(_listTimeout);
+      playlist = await listBookPlaylist(config, bookPath).timeout(_listTimeout);
     } catch (e) {
       LogUtils.loge('WEBDAV', 'upgrade partial queue failed: $e');
       return;
     }
     if (generation != _generation || !_partial || _loading) return;
-    if (files.length <= _files.length) {
+    // 服务器清单本身不完整（截断/失败/重复）：不能拿来升级。
+    if (!playlist.complete) return;
+    final decision = book_files.decidePartialUpgrade(
+      current: _files,
+      next: playlist.files,
+      bookPath: bookPath,
+    );
+    if (decision == book_files.PartialUpgrade.none) return;
+    if (decision == book_files.PartialUpgrade.markComplete) {
+      // 服务器清单和离线子集是同一组文件：只是补上了「完整」的确认。
       _partial = false;
       return;
     }
@@ -889,9 +900,10 @@ class WebDavPlayback {
       config: config,
       bookPath: bookPath,
       bookName: extras['webdavBookName'] as String? ?? '',
-      audioFiles: files,
+      audioFiles: playlist.files,
       autoPlay: _wantPlaying,
       resume: true,
+      partialList: false,
     );
   }
 

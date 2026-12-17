@@ -180,7 +180,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       setState(() {
         _audioFiles = playlist.files;
         _rows = _buildRows(playlist.groups);
-        _truncated = playlist.truncated;
+        _truncated = !playlist.complete;
         _subfolders = subfolders;
         _meta = WebDavMetadata.display(widget.bookPath, widget.bookName);
         _cacheTotal = playlist.files.length;

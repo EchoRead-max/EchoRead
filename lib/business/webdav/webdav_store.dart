@@ -30,6 +30,10 @@ class WebDavStore {
   /// 没勾「记住密码」时密码不落盘，但流媒体每次请求都要用它，所以本次运行期留在内存里。
   static String _sessionPassword = '';
 
+  /// 上一次 [saveConfig] 是否没能把旧密码从安全存储里清掉。界面据此提示，
+  /// 不能只显示「已保存」而把旧凭据留在系统里。
+  static bool lastCredentialCleanupFailed = false;
+
   // ------------------------------------------------------------ 书库身份
 
   /// 当前配置的书库隔离键（服务器/端口/根路径/账号，见 [WebDavApi.scopeKeyOf]）。
@@ -156,13 +160,18 @@ class WebDavStore {
   static Future<bool> saveConfig(WebDavConfig config) async {
     // 先读旧配置：判断「没填密码时能不能沿用会话密码」必须看保存前的账号。
     final previous = _decodeConfig();
+    lastCredentialCleanupFailed = false;
     var passwordStored = true;
     if (config.rememberPassword && config.password.isNotEmpty) {
       // 勾了记住密码：进安全存储（iOS 钥匙串），配置文件里只留空串。
       passwordStored = await SecureStore.write(SecureStore.webdavPassword, config.password);
     } else {
       // 不记住：连安全存储里的旧密码一起清掉，别留死凭据。
-      await SecureStore.delete(SecureStore.webdavPassword);
+      final cleared = await SecureStore.delete(SecureStore.webdavPassword);
+      if (!cleared) {
+        lastCredentialCleanupFailed = true;
+        LogUtils.loge('WEBDAV', 'old secure credential could not be removed');
+      }
     }
     if (config.password.isNotEmpty) {
       _sessionPassword = config.password;
@@ -271,12 +280,16 @@ class WebDavStore {
     return config;
   }
 
-  static Future<void> clearConfig() async {
+  /// 断开连接。返回密码是否真的从安全存储里清除；配置一定会被删掉。
+  ///
+  /// 钥匙串/Keystore 删除失败时不能显示「已断开」——密码可能还留在系统里。
+  static Future<bool> clearConfig() async {
     _sessionPassword = '';
-    await SecureStore.delete(SecureStore.webdavPassword);
+    final passwordCleared = await SecureStore.delete(SecureStore.webdavPassword);
     // 先删配置再通知：和 saveConfig 同理，不能让界面在删除完成前读到旧配置。
     await SPUtils.prefs?.remove(_keyConfig);
     revision.value++;
+    return passwordCleared;
   }
 
   // ---------------------------------------------------------------- 进度
