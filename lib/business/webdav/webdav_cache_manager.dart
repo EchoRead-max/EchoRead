@@ -179,6 +179,10 @@ class _DownloadJob {
   /// 自动缓存只预取当前集之后的几集；null = 整本（手动缓存/文件夹视图）。
   int? autoAhead;
 
+  /// 手动缓存最多往后覆盖多少集；null = 到最后一集。
+  /// 已经缓存/已经听过的集由调用方给的起点排除，这里只限制范围。
+  int? manualLimit;
+
   /// 运行期间又并进来了新文件/新起点：这一轮结束后再补一轮。
   bool needsAnotherPass = false;
 
@@ -950,6 +954,7 @@ class WebDavCacheManager {
     int priorityStartIndex = 0,
     bool priority = false,
     int? autoAhead,
+    int? limit,
     Map<String, int>? knownCached,
   }) {
     if (files.isEmpty) return;
@@ -966,13 +971,15 @@ class WebDavCacheManager {
     if (queuedIndex >= 0) {
       // 还在排队：合并成一份更全的清单，别再排一个重复的。
       final queued = _queue[queuedIndex];
+      final wasManual = queued.manual;
       _mergeInto(queued, files, knownCached: knownCached);
-      queued.manual = queued.manual || manual;
+      queued.manual = wasManual || manual;
       queued.config = config;
       if (bookName.isNotEmpty) queued.bookName = bookName;
       queued.priorityStartIndex = priorityStartIndex;
       if (manual) {
         queued.autoAhead = null;
+        queued.manualLimit = _mergeLimit(wasManual ? queued.manualLimit : -1, limit);
       } else if (queued.autoAhead != null && ahead != null) {
         queued.autoAhead = ahead;
       }
@@ -982,22 +989,26 @@ class WebDavCacheManager {
     final active = _active;
     if (active != null && active.key == jobKey && !active.isCancelled) {
       // 正在传：把新清单并进去；当前这轮用的是启动时的快照，结束后再补一轮。
+      final wasManual = active.manual;
       final beforeLength = active.files.length;
       final beforeStart = active.priorityStartIndex;
       final beforeAhead = active.autoAhead;
+      final beforeLimit = active.manualLimit;
       _mergeInto(active, files, knownCached: knownCached);
-      active.manual = active.manual || manual;
+      active.manual = wasManual || manual;
       active.config = config;
       if (bookName.isNotEmpty) active.bookName = bookName;
       active.priorityStartIndex = priorityStartIndex;
       if (manual) {
         active.autoAhead = null;
+        active.manualLimit = _mergeLimit(wasManual ? active.manualLimit : -1, limit);
       } else if (active.autoAhead != null && ahead != null) {
         active.autoAhead = ahead;
       }
       if (active.files.length != beforeLength ||
           active.priorityStartIndex != beforeStart ||
-          active.autoAhead != beforeAhead) {
+          active.autoAhead != beforeAhead ||
+          active.manualLimit != beforeLimit) {
         active.needsAnotherPass = true;
       }
       return;
@@ -1011,7 +1022,9 @@ class WebDavCacheManager {
       files: files,
       manual: manual,
       priorityStartIndex: priorityStartIndex,
-    )..autoAhead = ahead;
+    )
+      ..autoAhead = ahead
+      ..manualLimit = manual ? limit : null;
     if (priority) {
       _queue.insert(0, job);
     } else {
@@ -1023,6 +1036,13 @@ class WebDavCacheManager {
       unawaited(_primeProgress(job, knownCached: knownCached));
     }
     unawaited(_pump());
+  }
+
+  /// 合并两个手动缓存范围：-1 表示之前是自动任务（没设范围），null 表示到最后一集。
+  static int? _mergeLimit(int? current, int? next) {
+    if (current != null && current < 0) return next;
+    if (current == null || next == null) return null;
+    return current > next ? current : next;
   }
 
   static void _mergeInto(
@@ -1366,19 +1386,15 @@ class WebDavCacheManager {
       final ahead = job.manual ? null : job.autoAhead;
       final List<int> order;
       if (ahead != null) {
-        // 自动缓存只预取当前集之后的几集；正在流式播放的这一集不重复下载，
-        // 等切到下一集时再作为「上一集」补回来。
+        // 自动缓存只预取当前集之后的几集：当前集正在流式播放，不重复下载；
+        // 已经听过的集也不再回补。
         final end = math.min(start + 1 + ahead, files.length);
-        order = <int>[
-          for (var i = start + 1; i < end; i++) i,
-          if (start > 0) start - 1,
-        ];
+        order = <int>[for (var i = start + 1; i < end; i++) i];
       } else {
-        // 手动缓存/文件夹视图缓存：从当前进度往后先下，再回头补前面的。
-        order = <int>[
-          for (var i = start; i < files.length; i++) i,
-          for (var i = 0; i < start; i++) i,
-        ];
+        // 手动缓存：从当前/上次听到的集往后，最多 limit 集；不再回头补前面的。
+        final limit = job.manualLimit;
+        final end = limit == null || limit <= 0 ? files.length : math.min(start + limit, files.length);
+        order = <int>[for (var i = start; i < end; i++) i];
       }
       final api = WebDavApi(job.config);
       var done = 0;

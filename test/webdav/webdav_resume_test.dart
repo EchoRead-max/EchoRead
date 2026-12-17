@@ -128,6 +128,15 @@ void main() {
       );
       expect(full.isFinished, isTrue);
     });
+
+    test('手动缓存从当前集往后：听完的书停在最后一集，不回到开头', () {
+      final finished = progress(filePath: 'CD2/02.mp3', index: 3, position: 600);
+      expect(WebDavProgress.cacheStartIndex(finished, files, book), 3);
+      final midway = progress(filePath: 'CD2/01.mp3', index: 2, position: 10);
+      expect(WebDavProgress.cacheStartIndex(midway, files, book), 2);
+      expect(WebDavProgress.cacheStartIndex(null, files, book), 0);
+      expect(WebDavProgress.cacheStartIndex(midway, const [], book), 0);
+    });
   });
 
   group('启动续播用哪份清单', () {

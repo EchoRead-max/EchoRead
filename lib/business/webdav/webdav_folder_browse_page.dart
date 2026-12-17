@@ -218,7 +218,11 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
   }
 
   /// 缓存这个文件夹。它里面有子文件夹（多碟的书）的话，整本连起来一起缓存。
+  /// 先问范围，再从当前/上次听到的集往后下；已听/已缓存跳过。
   Future<void> _cacheFolder(WebDavEntry folder) async {
+    final range = await showCacheRangeSheet(context);
+    if (range == null || !mounted) return;
+    final limit = range == 0 ? null : range;
     try {
       final playlist = await WebDavPlayback.listBookPlaylist(widget.config, folder.hrefPath);
       final files = playlist.files;
@@ -232,10 +236,12 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
         ToastUtils.showError(context, 'webdav.no_audio'.tr());
         return;
       }
+      final start = WebDavPlayback.cacheStartIndex(widget.config, folder.hrefPath, files);
+      final end = limit == null ? files.length : math.min(start + limit, files.length);
       var bytes = 0;
       var known = true;
-      for (final file in files) {
-        final length = file.contentLength;
+      for (var i = start; i < end; i++) {
+        final length = files[i].contentLength;
         if (length == null || length <= 0) {
           known = false;
         } else {
@@ -250,6 +256,8 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
         bookName: folder.name,
         files: files,
         manual: true,
+        priorityStartIndex: start,
+        limit: limit,
       );
       ToastUtils.showSuccess(context, 'webdav.downloading'.tr());
     } catch (e) {
@@ -275,7 +283,7 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
             ),
           )),
         ),
-        AppSheetAction(icon: Icons.download_rounded, label: 'webdav.cache_all'.tr(), onTap: () => _cacheFolder(folder)),
+        AppSheetAction(icon: Icons.download_rounded, label: 'webdav.cache_options'.tr(), onTap: () => _cacheFolder(folder)),
       ],
     );
   }

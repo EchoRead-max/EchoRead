@@ -440,6 +440,29 @@ class WebDavProgress {
     return (index: index, position: progress.positionInFile < 0 ? 0.0 : progress.positionInFile);
   }
 
+  /// 由保存的进度算出「手动缓存」从哪里开始。
+  ///
+  /// 和 [resolveStart] 不同：整本听完时也返回最后一集，而不是回到第 0 集——
+  /// 已经听过的集不再缓存；从当前集往后缓存到最后一集即可。
+  static int cacheStartIndex(WebDavProgress? progress, List<WebDavEntry> files, String bookPath) {
+    if (progress == null || files.isEmpty) return 0;
+    var index = -1;
+    if (progress.filePath.isNotEmpty) {
+      index = files.indexWhere((file) => file.relPathUnder(bookPath) == progress.filePath);
+    }
+    if (index < 0 && progress.fileName.isNotEmpty) {
+      final sameName = [
+        for (var i = 0; i < files.length; i++)
+          if (files[i].name == progress.fileName) i,
+      ];
+      if (sameName.length == 1) index = sameName.single;
+    }
+    if (index < 0 && progress.fileIndex >= 0 && progress.fileIndex < files.length) {
+      index = progress.fileIndex;
+    }
+    return index < 0 ? 0 : index;
+  }
+
   /// 把载入起点收口到安全范围：越界/负数下标回 0，非法位置（负数/NaN/∞）归 0。
   ///
   /// [resolveStart] 的输出已保证安全，这里是给非续播路径的 [index] 和后续

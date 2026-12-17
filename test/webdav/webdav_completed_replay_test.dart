@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_network.dart';
@@ -134,6 +135,67 @@ void main() {
     expect(fake.pauseCalls, pauseBefore, reason: '播完后点播放键不应走 pause 分支');
     expect(fake.seekCalls, greaterThan(seekBefore), reason: '应 seek 回起点触发重播');
   });
+
+  test('断网时当前集有缓存：切到本地缓存队列继续，不再等网络', () async {
+    const book = '/dav/离线书';
+    final files = [
+      WebDavEntry.under(book, '01.mp3', size: 100),
+      WebDavEntry.under(book, '02.mp3', size: 100),
+    ];
+
+    // 只缓存第一集：在线时第二集是远程源。
+    final root = await WebDavCacheManager.cacheRoot();
+    final dir = Directory(
+      '${root.path}${Platform.pathSeparator}${WebDavApi(config).scopeKey}'
+      '${Platform.pathSeparator}${WebDavCacheManager.bookDirName(book)}',
+    );
+    await dir.create(recursive: true);
+    await File('${dir.path}${Platform.pathSeparator}01.mp3').writeAsBytes(<int>[1, 2, 3]);
+
+    WebDavNetwork.status.value = WebDavNetworkType.wifi;
+    final result = await WebDavPlayback.play(
+      config: config,
+      bookPath: book,
+      bookName: '离线书',
+      audioFiles: files,
+      startIndex: 0,
+      autoPlay: true,
+    );
+    expect(result, WebDavPlayResult.ok);
+    await settle();
+    final onlineUris = _urisIn(fake.loadSourceMaps.last);
+    expect(onlineUris.any((uri) => uri.startsWith('file:')), isTrue);
+    expect(onlineUris.any((uri) => uri.startsWith('http')), isTrue);
+
+    WebDavNetwork.status.value = WebDavNetworkType.offline;
+    await settle(250);
+
+    expect(fake.loadSourceMaps.length, greaterThan(1), reason: '断网后应重新装本地缓存队列');
+    final offlineUris = _urisIn(fake.loadSourceMaps.last);
+    expect(offlineUris, hasLength(1), reason: '缓存里只有第一集');
+    expect(offlineUris.single.startsWith('file:'), isTrue, reason: '必须用本地文件，不能继续走 http');
+  });
+}
+
+/// 从 just_audio 的 source map 里递归收集 uri（file:// 或 http://）。
+List<String> _urisIn(Object? node) {
+  final result = <String>[];
+  void visit(Object? value) {
+    if (value is Map) {
+      final uri = value['uri'];
+      if (uri is String) result.add(uri);
+      for (final child in value.values) {
+        visit(child);
+      }
+    } else if (value is List) {
+      for (final child in value) {
+        visit(child);
+      }
+    }
+  }
+
+  visit(node);
+  return result;
 }
 
 // ------------------------------------------------------------------ 假音频平台
@@ -143,6 +205,7 @@ class _RecordingJustAudioPlatform extends JustAudioPlatform {
   int pauseCalls = 0;
   int seekCalls = 0;
   int loadCalls = 0;
+  final List<Map<dynamic, dynamic>> loadSourceMaps = [];
   _RecordingPlayer? _current;
 
   void resetCounters() {
@@ -150,6 +213,7 @@ class _RecordingJustAudioPlatform extends JustAudioPlatform {
     pauseCalls = 0;
     seekCalls = 0;
     loadCalls = 0;
+    loadSourceMaps.clear();
   }
 
   void emitCompleted() => _current?.emitCompleted();
@@ -200,6 +264,7 @@ class _RecordingPlayer extends AudioPlayerPlatform {
   @override
   Future<LoadResponse> load(LoadRequest request) async {
     platform.loadCalls++;
+    platform.loadSourceMaps.add(request.audioSourceMessage.toMap());
     _emit(ProcessingStateMessage.ready, Duration.zero, index: request.initialIndex);
     return LoadResponse(duration: _duration);
   }

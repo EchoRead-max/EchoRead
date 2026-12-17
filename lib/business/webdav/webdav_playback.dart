@@ -88,6 +88,8 @@ class WebDavPlayback {
 
   static const Duration _loadTimeout = Duration(seconds: 30);
   static const Duration _saveInterval = Duration(seconds: 5);
+  /// 锁屏/后台的进度落盘周期：没人看界面，少写几次盘；切后台/暂停时会 flush 补上。
+  static const Duration _saveIntervalBackground = Duration(seconds: 15);
   /// 换书/续播前列整本书清单的总预算。CD2 这类网盘代理一次 PROPFIND 要 1-2 秒，
   /// 大部头（几十个子目录）走完加内部重试轻松超过 15 秒——预算给太小，换书就
   /// 「经常播放不了」。内部单次请求有 20s 超时×3 次重试，这里只是防挂死的天花板。
@@ -123,6 +125,9 @@ class WebDavPlayback {
   static WebDavConfig? _config;
   static List<WebDavEntry> _files = const [];
   static bool _partial = false;
+
+  /// 当前队列里是否还有未缓存（要走网络）的集。断网时据此决定是否切到本地缓存。
+  static bool _queueHasRemote = false;
 
   static DateTime? _pausedAt;
   static String? _pausedItemId;
@@ -429,6 +434,20 @@ class WebDavPlayback {
     return (await listBookPlaylist(config, bookPath)).files;
   }
 
+  /// 手动缓存从哪一集开始：正在播的书用当前集（按相对路径校验），否则用保存的进度。
+  /// 已经听过的集不再缓存；整本听完时也从最后一集开始，而不是回到第 0 集。
+  static int cacheStartIndex(WebDavConfig config, String bookPath, List<WebDavEntry> files) {
+    if (files.isEmpty) return 0;
+    final now = nowPlaying();
+    if (now != null && now.bookPath == bookPath) {
+      final byPath = files.indexWhere((file) => file.relPathUnder(bookPath) == now.filePath);
+      if (byPath >= 0) return byPath;
+      if (now.fileIndex >= 0 && now.fileIndex < files.length) return now.fileIndex;
+    }
+    final progress = WebDavStore.loadProgress(bookPath, scopeKey: WebDavApi(config).scopeKey);
+    return WebDavProgress.cacheStartIndex(progress, files, bookPath);
+  }
+
   static Future<WebDavPlayResult> _load({
     required WebDavConfig config,
     required String bookPath,
@@ -490,6 +509,10 @@ class WebDavPlayback {
       final cached = cachedDir == null
           ? const <String, int>{}
           : await WebDavCacheManager.cachedFilesIn(cachedDir);
+      // 这一份队列里还有多少集要靠网络：断网时只有当前集在缓存里才切到缓存队列。
+      final allCached = audioFiles.every((entry) => cached.containsKey(entry.relPathUnder(bookPath)));
+      _bookFullyCached = !partialList && allCached;
+      _queueHasRemote = !allCached;
 
       final fileCount = audioFiles.length;
       final sources = <AudioSource>[];
@@ -597,8 +620,6 @@ class WebDavPlayback {
         // 截断）缺哪些集是未知的，自动缓存会把缺角清单记成「整本已缓存」，
         // 之后离线恢复就会拿它当完整书。截断/离线的书让用户手动按需缓存。
         // 自动缓存只预取当前集之后的几集：当前集正在流式播放，不重复下载。
-        final allCached = audioFiles.every((entry) => cached.containsKey(entry.relPathUnder(bookPath)));
-        _bookFullyCached = allCached;
         _prefetchIndex = index;
         if (!allCached) {
           WebDavCacheManager.downloadBook(
@@ -613,7 +634,6 @@ class WebDavPlayback {
           );
         }
       } else {
-        _bookFullyCached = false;
         _prefetchIndex = index;
       }
       // 换了书，之前听完的那些可以清缓存了（它们已经不在播放器里）。
@@ -788,6 +808,11 @@ class WebDavPlayback {
       final generation = _generation;
       while (true) {
         if (WebDavNetwork.isOffline) {
+          // 先看看能不能切到本地缓存继续；切成功的话这一轮恢复就作废了。
+          if (!_partial && _queueHasRemote) {
+            await _downgradeToCache();
+            if (generation != _generation) return;
+          }
           // 没网时重试也没用：先停下（界面别显示成在播），等网络回来再续。
           final firstTime = !_resumeWhenOnline;
           _resumeWhenOnline = true;
@@ -856,7 +881,11 @@ class WebDavPlayback {
   }
 
   static void _onNetworkChanged() {
-    if (WebDavNetwork.isOffline) return;
+    if (WebDavNetwork.isOffline) {
+      // 有缓存就切到本地缓存继续播；当前集没缓存则保持原状，交给错误恢复暂停/等网络。
+      if (!_partial && _queueHasRemote) unawaited(_downgradeToCache());
+      return;
+    }
     if (_resumeWhenOnline) {
       final deadline = _resumeDeadline;
       _resumeWhenOnline = false;
@@ -866,6 +895,51 @@ class WebDavPlayback {
     }
     // 离线时只装进了已缓存的那几集：联网了换成完整队列，位置不变。
     if (_partial && !_loading && _files.isNotEmpty) unawaited(_upgradePartial());
+  }
+
+  /// 网络断开但本地有缓存：把队列换成「已缓存的那几集」，从上次位置继续。
+  ///
+  /// 只有当前这一集确实在缓存里才切；当前集没缓存就保持原状，交给正常的
+  /// 离线暂停/等网络逻辑。切换后标记 partial，联网时再由 [_upgradePartial] 换回完整队列。
+  static Future<void> _downgradeToCache() async {
+    final config = _config;
+    if (config == null || _files.isEmpty || _loading) return;
+    final extras = _currentExtras();
+    final bookPath = extras['webdavBookPath'] as String? ?? '';
+    if (bookPath.isEmpty) return;
+    final generation = _generation;
+    final good = _lastGood;
+    var relPath = extras['webdavFilePath'] as String? ?? '';
+    var position = player.position.inMilliseconds / 1000.0;
+    if (good != null && good.index >= 0 && good.index < _files.length) {
+      relPath = _files[good.index].relPathUnder(bookPath);
+      position = good.position;
+    }
+    if (relPath.isEmpty) return;
+    final List<WebDavEntry> cached;
+    try {
+      cached = await WebDavCacheManager.loadCachedEntries(bookPath, scopeKey: WebDavApi(config).scopeKey);
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'downgrade to cache failed: $e');
+      return;
+    }
+    if (generation != _generation || _loading || cached.isEmpty) return;
+    final index = cached.indexWhere((entry) => entry.relPathUnder(bookPath) == relPath);
+    if (index < 0) return; // 当前集不在缓存里，不能跳到别的集
+    if (_partial && _files.length == cached.length) return;
+    LogUtils.log('WEBDAV', 'offline: switch to ${cached.length} cached files at $relPath');
+    await flush();
+    if (generation != _generation) return;
+    await play(
+      config: config,
+      bookPath: bookPath,
+      bookName: extras['webdavBookName'] as String? ?? '',
+      audioFiles: cached,
+      startIndex: index,
+      seekSeconds: position,
+      autoPlay: _wantPlaying,
+      partialList: true,
+    );
   }
 
   static Future<void> _upgradePartial() async {
@@ -1027,9 +1101,10 @@ class WebDavPlayback {
       }
       final lastSavedAt = _lastSavedAt;
       final key = '$bookPath#$fileIndex';
+      final saveInterval = AppLifecycle.backgrounded ? _saveIntervalBackground : _saveInterval;
       if (key != _lastSavedKey ||
           lastSavedAt == null ||
-          now.difference(lastSavedAt) >= _saveInterval) {
+          now.difference(lastSavedAt) >= saveInterval) {
         _persist(extras, positionSeconds, now);
       } else {
         _dirty = true;

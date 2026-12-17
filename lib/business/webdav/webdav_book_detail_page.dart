@@ -373,18 +373,27 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
 
   // ---------------------------------------------------------------- 缓存
 
-  /// 整本书的字节数；服务器没报大小时返回 null。
-  int? get _bookBytes {
+  /// 指定区间内的字节数；服务器没报大小时返回 null。
+  int? _bytesBetween(List<WebDavEntry> files, int start, int end) {
+    if (end <= start) return null;
     var bytes = 0;
-    for (final file in _audioFiles) {
-      final length = file.contentLength;
+    for (var i = start; i < end; i++) {
+      final length = files[i].contentLength;
       if (length == null || length <= 0) return null;
       bytes += length;
     }
-    return _audioFiles.isEmpty ? null : bytes;
+    return bytes;
   }
 
-  Future<void> _cacheWholeBook() async {
+  /// 手动缓存：先问范围（接下来 50/100 集或到最后一集），再从当前/上次
+  /// 听到的集往后下；已经听过和已经缓存过的集直接跳过。
+  Future<void> _chooseCacheRange() async {
+    final limit = await showCacheRangeSheet(context);
+    if (limit == null || !mounted) return;
+    await _cacheWholeBook(limit: limit == 0 ? null : limit);
+  }
+
+  Future<void> _cacheWholeBook({int? limit}) async {
     final files = _audioFiles;
     if (files.isEmpty) return;
     // 目录太深/太多时列表不完整：缺的章节会被当成「全部缓存完了」。让用户去
@@ -393,18 +402,18 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       ToastUtils.showError(context, 'webdav.folders_truncated'.tr());
       return;
     }
+    final startIndex = WebDavPlayback.cacheStartIndex(widget.config, widget.bookPath, files);
+    final end = limit == null ? files.length : math.min(startIndex + limit, files.length);
     // 移动网络下手动缓存：问一句要用多少流量。
-    if (!await confirmCellularDownload(context, bytes: _bookBytes) || !mounted) return;
-    // 正在听的那一集往后先下：听到下一集时多半已经就绪。
-    final playingKey = _playingKey.value;
-    final startIndex = playingKey.isEmpty ? 0 : files.indexWhere((file) => file.relPathUnder(widget.bookPath) == playingKey);
+    if (!await confirmCellularDownload(context, bytes: _bytesBetween(files, startIndex, end)) || !mounted) return;
     WebDavCacheManager.downloadBook(
       config: widget.config,
       bookPath: widget.bookPath,
       bookName: widget.bookName,
       files: files,
       manual: true,
-      priorityStartIndex: math.max(0, startIndex),
+      priorityStartIndex: startIndex,
+      limit: limit,
     );
     _downloading.value = true;
     if (!mounted) return;
@@ -847,8 +856,10 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
           label = '${'webdav.downloading'.tr()} $_cacheDone/$_cacheTotal';
           tooltip = 'webdav.cancel_download'.tr();
         } else {
-          label = _cacheDone > 0 ? '${'webdav.cache_all'.tr()} $_cacheDone/$_cacheTotal' : 'webdav.cache_all'.tr();
-          tooltip = 'webdav.cache_all'.tr();
+          label = _cacheDone > 0
+              ? '${'webdav.cache_options'.tr()} $_cacheDone/$_cacheTotal'
+              : 'webdav.cache_options'.tr();
+          tooltip = 'webdav.cache_options'.tr();
         }
         final color = fullyCached
             ? AppUi.success(context)
@@ -862,7 +873,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                 ? _clearCache
                 : downloading
                     ? _cancelCaching
-                    : _cacheWholeBook;
+                    : _chooseCacheRange;
         return Tooltip(
           message: tooltip,
           child: OutlinedButton.icon(

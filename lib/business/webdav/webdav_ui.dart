@@ -975,6 +975,37 @@ Future<T?> showAppSheet<T>(
   );
 }
 
+/// 手动缓存范围：接下来 50 / 100 集，或到最后一集。
+///
+/// 返回 50 / 100 / 0（到最后一集）；null 表示取消。实际起点由调用方按
+/// 「当前/上次听到的集」计算，已经缓存和已经听过的集不会被重新下载。
+Future<int?> showCacheRangeSheet(BuildContext context) {
+  return showAppSheet<int>(
+    context,
+    builder: (sheetContext) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AppSheetHeader('webdav.cache_range_title'.tr(), subtitle: 'webdav.cache_range_sub'.tr()),
+          for (final (value, key) in const [
+            (50, 'webdav.cache_next_50'),
+            (100, 'webdav.cache_next_100'),
+            (0, 'webdav.cache_to_end'),
+          ])
+            ListTile(
+              title: Text(
+                key.tr(),
+                style: TextStyle(fontSize: 14.5, color: AppUi.textPrimary(sheetContext)),
+              ),
+              onTap: () => Navigator.of(sheetContext).pop(value),
+            ),
+          const SizedBox(height: 8),
+        ],
+      ),
+    ),
+  );
+}
+
 class AppSheetHeader extends StatelessWidget {
   const AppSheetHeader(this.title, {super.key, this.subtitle});
 

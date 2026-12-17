@@ -539,7 +539,15 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     await _push(const Player());
   }
 
-  Future<void> _downloadBook(ShelfBook book) async {
+  /// 手动缓存：先问范围（接下来 50/100 集或到最后一集），再从当前/上次
+  /// 听到的集往后下；已经听过和已经缓存过的集直接跳过。
+  Future<void> _chooseCacheRange(ShelfBook book) async {
+    final limit = await showCacheRangeSheet(context);
+    if (limit == null || !mounted) return;
+    await _downloadBook(book, limit: limit == 0 ? null : limit);
+  }
+
+  Future<void> _downloadBook(ShelfBook book, {int? limit}) async {
     final config = _config;
     if (config == null || _pendingDownloads.contains(book.path)) return;
     if (WebDavCacheManager.isDownloading(book.path, scopeKey: WebDavApi(config).scopeKey)) return;
@@ -560,10 +568,13 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         ToastUtils.showError(context, 'webdav.no_audio'.tr());
         return;
       }
+      final files = playlist.files;
+      final start = WebDavPlayback.cacheStartIndex(config, book.path, files);
+      final end = limit == null ? files.length : math.min(start + limit, files.length);
       var bytes = 0;
       var known = true;
-      for (final file in playlist.files) {
-        final length = file.contentLength;
+      for (var i = start; i < end; i++) {
+        final length = files[i].contentLength;
         if (length == null || length <= 0) {
           known = false;
         } else {
@@ -576,8 +587,10 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         config: config,
         bookPath: book.path,
         bookName: book.name,
-        files: playlist.files,
+        files: files,
         manual: true,
+        priorityStartIndex: start,
+        limit: limit,
       );
       if (!mounted) return;
       ToastUtils.showSuccess(context, 'webdav.downloading'.tr());
@@ -708,7 +721,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
             },
           )
         else
-          AppSheetAction(icon: Icons.download_rounded, label: 'webdav.cache_all'.tr(), onTap: () => _downloadBook(book)),
+          AppSheetAction(icon: Icons.download_rounded, label: 'webdav.cache_options'.tr(), onTap: () => _chooseCacheRange(book)),
         if ((_cacheCountMap[book.path] ?? 0) > 0)
           AppSheetAction(
             icon: Icons.delete_outline_rounded,

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'package:echoread/business/utils/app_lifecycle.dart';
 import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/utils/storage_space.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
@@ -462,8 +463,52 @@ void main() {
 
     final dir = await bookDir();
     final cached = await WebDavCacheManager.cachedFilesIn(dir);
-    // 当前集 e3 不下；窗口是 e4..e7，外加作为「上一集」补回来的 e2。
-    expect(cached.keys.toSet(), {'e2.mp3', 'e4.mp3', 'e5.mp3', 'e6.mp3', 'e7.mp3'});
+    // 当前集 e3 和已经听过的 e2 都不下；窗口只有 e4..e7。
+    expect(cached.keys.toSet(), {'e4.mp3', 'e5.mp3', 'e6.mp3', 'e7.mp3'});
+  });
+
+  test('手动缓存限定集数：从当前集往后只下 limit 集，不回补前面', () async {
+    WebDavNetwork.status.value = WebDavNetworkType.wifi;
+    final entries = [for (var i = 0; i < 10; i++) WebDavEntry.under(book, 'm$i.mp3', size: 1024)];
+    for (var i = 0; i < 10; i++) {
+      dav.files['$book/m$i.mp3'] = bytes(1024, 150 + i);
+    }
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: entries,
+      manual: true,
+      priorityStartIndex: 4,
+      limit: 3,
+    );
+    await done.future.timeout(const Duration(seconds: 30));
+
+    final dir = await bookDir();
+    final cached = await WebDavCacheManager.cachedFilesIn(dir);
+    expect(cached.keys.toSet(), {'m4.mp3', 'm5.mp3', 'm6.mp3'});
+    expect(WebDavCacheManager.activeDownloads(), isEmpty);
+  });
+
+  test('锁屏/后台不打断缓存：任务照常下完', () async {
+    AppLifecycle.backgrounded = true;
+    addTearDown(() => AppLifecycle.backgrounded = false);
+    final data = bytes(4096, 77);
+    dav.files['$book/bg.mp3'] = data;
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: [WebDavEntry.under(book, 'bg.mp3', size: data.length)],
+      manual: true,
+    );
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.done, 1);
+    final dir = await bookDir();
+    final cached = await WebDavCacheManager.cachedFilesIn(dir);
+    expect(cached.keys, contains('bg.mp3'));
   });
 
   test('关掉自动缓存：正在传的自动任务立刻停，残片保留', () async {
