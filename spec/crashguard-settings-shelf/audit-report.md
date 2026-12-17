@@ -1,4 +1,4 @@
-﻿# EchoRead Flutter 项目只读深度审计报告
+# EchoRead Flutter 项目只读深度审计报告
 
 - **日期**: 2026-12-15
 - **项目根**: `C:\Users\Administrator\Downloads\ipa_analysis\webdav_work\app_src`

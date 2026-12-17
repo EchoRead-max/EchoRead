@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 
 import 'package:echoread/business/utils/log_utils.dart';
 import 'package:echoread/business/utils/player_utils.dart';

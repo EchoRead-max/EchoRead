@@ -7,10 +7,10 @@ on:
     inputs:
       macos_runner:
         # macos-latest 偶尔会长时间排不到 runner（约 15 分钟后被取消）；
-        # 手动触发时可以换 macos-14 / macos-15 / macos-13 重试。
+        # 默认用已验证可用的 macos-15-intel，也可手动换 macos-14 / macos-15 / macos-13。
         description: 'macOS runner label'
         required: false
-        default: 'macos-latest'
+        default: 'macos-15-intel'
   push:
     branches: [master, main]
 
@@ -33,6 +33,9 @@ jobs:
           flutter-version: 3.50.3
           channel: stable
           cache: true
+
+      - name: Encoding check
+        run: dart run tool/check_encoding.dart
 
       - name: Fetch dependencies
         env:
@@ -61,7 +64,7 @@ jobs:
           retention-days: 30
 
   build:
-    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -71,6 +74,9 @@ jobs:
           flutter-version: 3.50.3
           channel: stable
           cache: true
+
+      - name: Encoding check
+        run: dart run tool/check_encoding.dart
 
       - name: Fetch dependencies
         # 用和本地同一套镜像源 + 强制按 pubspec.lock 解析：

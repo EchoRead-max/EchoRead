@@ -1,4 +1,4 @@
-﻿import 'package:echoread/business/webdav/webdav_config_page.dart';
+import 'package:echoread/business/webdav/webdav_config_page.dart';
 import 'package:echoread/business/webdav/webdav_library_page.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:flutter/material.dart';
