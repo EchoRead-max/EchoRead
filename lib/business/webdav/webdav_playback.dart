@@ -7,6 +7,7 @@ import 'package:echoread/business/utils/app_lifecycle.dart';
 import 'package:echoread/business/utils/log_utils.dart';
 import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
+import 'package:echoread/business/webdav/webdav_audio_source.dart';
 import 'package:echoread/business/webdav/webdav_book_files.dart' as book_files;
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
 import 'package:echoread/business/webdav/webdav_listen_log.dart';
@@ -375,11 +376,12 @@ class WebDavPlayback {
     final progress = WebDavStore.loadProgress(bookPath, scopeKey: scopeKey);
     final dir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: scopeKey);
     final cached = dir == null ? const <WebDavEntry>[] : await WebDavCacheManager.loadCachedEntries(bookPath, scopeKey: scopeKey);
-    final cacheTotal = dir == null ? null : (await WebDavCacheManager.cacheSummaryOf(bookPath, scopeKey: scopeKey))?.total;
+    final summary = dir == null ? null : await WebDavCacheManager.cacheSummaryOf(bookPath, scopeKey: scopeKey);
     final plan = planLaunch(
       progress: progress,
       cached: cached,
-      cacheTotal: cacheTotal,
+      cacheTotal: summary?.total,
+      cacheComplete: summary?.complete,
       offline: WebDavNetwork.isOffline,
     );
     if (plan.useCache) return (files: cached, partial: plan.partial, cachedCount: cached.length);
@@ -428,10 +430,6 @@ class WebDavPlayback {
     } catch (e) {
       LogUtils.loge('WEBDAV', 'resume on launch failed: $e');
     }
-  }
-
-  static Future<List<WebDavEntry>> listBookFiles(WebDavConfig config, String bookPath) async {
-    return (await listBookPlaylist(config, bookPath)).files;
   }
 
   /// 手动缓存从哪一集开始：正在播的书用当前集（按相对路径校验），否则用保存的进度。
@@ -552,7 +550,10 @@ class WebDavPlayback {
             tag: tag,
           );
         } else {
-          source = AudioSource.uri(config.uriFor(entry.hrefPath), headers: auth, tag: tag);
+          // 不能把认证头直接交给 just_audio：它的本地代理在跨域重定向后仍会
+          // 带原始 Authorization。改走 WebDavStreamAudioSource，由 WebDavApi
+          // 统一做「同源才带认证」的安全重定向和 Range 校验。
+          source = WebDavStreamAudioSource(config: config, entry: entry, tag: tag);
         }
         sources.add(source);
         items.add(tag);
@@ -692,19 +693,27 @@ class WebDavPlayback {
       final index = _files.indexWhere((file) => file.relPathUnder(stop.bookPath) == stop.startFilePath);
       if (index >= 0) {
         await seekTo(index, position: position);
+        var played = false;
         try {
           await player.play();
+          played = true;
         } catch (e) {
           LogUtils.loge('WEBDAV', 'restart from sleep stop failed: $e');
         }
+        if (played) WebDavStore.clearSleepStop();
         return true;
       }
     }
     var files = <WebDavEntry>[];
+    var partial = true;
     try {
-      files = await listBookFiles(config, stop.bookPath).timeout(_listTimeout);
+      final playlist = await listBookPlaylist(config, stop.bookPath).timeout(_listTimeout);
+      files = playlist.files;
+      // 章节太多/目录太深时服务器清单不完整：不能当成整本书续播。
+      partial = !playlist.complete;
     } catch (e) {
       files = await WebDavCacheManager.loadCachedEntries(stop.bookPath, scopeKey: WebDavApi(config).scopeKey);
+      partial = true;
     }
     final index = files.indexWhere((file) => file.relPathUnder(stop.bookPath) == stop.startFilePath);
     if (index < 0) return false;
@@ -715,7 +724,9 @@ class WebDavPlayback {
       audioFiles: files,
       startIndex: index,
       seekSeconds: position,
+      partialList: partial,
     );
+    if (result == WebDavPlayResult.ok) WebDavStore.clearSleepStop();
     return result == WebDavPlayResult.ok;
   }
 
@@ -965,11 +976,22 @@ class WebDavPlayback {
     );
     if (decision == book_files.PartialUpgrade.none) return;
     if (decision == book_files.PartialUpgrade.markComplete) {
-      // 服务器清单和离线子集是同一组文件：只是补上了「完整」的确认。
-      _partial = false;
+      // 路径集合一致，但播放器每一集的 extras 和已落盘进度还标着 partial。
+      // 只改内存标记会让后续进度继续写 partial=true、整本听完判定失真：
+      // 等进度落盘后用同一份清单重新载入一次，把 extras/进度一起换成完整状态。
+      await flush();
+      await play(
+        config: config,
+        bookPath: bookPath,
+        bookName: extras['webdavBookName'] as String? ?? '',
+        audioFiles: _files,
+        autoPlay: _wantPlaying,
+        resume: true,
+        partialList: false,
+      );
       return;
     }
-    flush();
+    await flush();
     await play(
       config: config,
       bookPath: bookPath,
@@ -1243,17 +1265,20 @@ class WebDavPlayback {
         if (!_loading) unawaited(_recoverNow());
         return;
       }
+      final item = currentItem;
+      // 这本书真的响起来了：睡眠定时那一篇翻过去了。不能只放在「从暂停恢复」
+      // 分支里——从定时停下的位置点重播时 _pausedAt 已被主动清空，旧标记会一直
+      // 留到下次启动，让已经重新听过的书不再自动续播。
+      final playingBook = item?.extras?['webdavBookPath'];
+      if (playingBook is String && playingBook.isNotEmpty) {
+        final stop = WebDavStore.loadSleepStop();
+        if (stop != null && stop.bookPath == playingBook) WebDavStore.clearSleepStop();
+      }
       final pausedAt = _pausedAt;
       final pausedItemId = _pausedItemId;
       _pausedAt = null;
       _pausedItemId = null;
-      final item = currentItem;
       if (pausedAt == null || item == null || pausedItemId != item.id) return;
-      // 用户自己按了播放：睡眠定时那一篇翻过去了。
-      final stop = WebDavStore.loadSleepStop();
-      if (stop != null && stop.bookPath == item.extras?['webdavBookPath']) {
-        WebDavStore.clearSleepStop();
-      }
       if (!WebDavPrefs.autoRewind) return;
       final pausedFor = DateTime.now().difference(pausedAt);
       if (pausedFor <= WebDavPrefs.rewindThreshold) return;

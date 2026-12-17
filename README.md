@@ -4,7 +4,7 @@ EchoRead 是一个**单源、无账号、本地优先**的 WebDAV 有声书播�
 
 它把你自己整理在 WebDAV 上的有声书目录——NAS、Nextcloud / ownCloud、Alist、CloudDrive2 等——直接变成书架：自动识别书、多碟连播、边听边缓存、锁屏与耳机控制、睡眠定时、收听统计。没有云端账号，不上传任何媒体；配置、进度、缓存和统计都留在本机。
 
-- 版本：`1.2.1+17`
+- 版本：`1.2.3+19`
 - 技术栈：Flutter `3.50.3` / Dart `3.14`
 - 平台：iOS 13+；Android（Flutter 默认 minSdk）
 - 仓库：<https://github.com/EchoRead-max/EchoRead>
@@ -163,6 +163,7 @@ EchoRead 不提供任何媒体资源，也不做内容分发；它只是一个�
 - **密码不落明文**：WebDAV 密码存 iOS Keychain / Android Keystore（`flutter_secure_storage`）；配置 JSON 里只有空串。老版本明文密码会在启动时自动迁移进安全存储。
 - **默认 HTTPS**：新建配置默认 HTTPS；HTTP 是明文传输，保存前必须二次确认，连接后也不会自动从 HTTPS 降级到 HTTP。
 - **重定向防护**：跟随重定向时只允许 http / https，HTTPS→HTTP 降级直接拒绝；跳到别的主机会自动去掉认证头，避免把账号密码送给第三方。
+- **播放同样安全**：远程音频走 `WebDavStreamAudioSource`，不把认证头交给 just_audio 的代理；每次 Range 请求都重新解析重定向，跨域目标收不到 `Authorization`，CDN 签名地址过期也会重新获取。
 - **路径防护**：服务器返回的 href 会做规范化，丢弃 `..` / `.` / NUL 和编码斜杠拆出的越界段；下载落盘时每个路径段也会做安全处理。
 - **书库隔离**：进度、书签、元数据、分类标签、统计、封面、缓存都按「服务器 + 根路径 + 账号」隔离；换服务器不会串数据。
 - **无遥测**：不包含统计 / 崩溃上报 / 广告 SDK；不向第三方上传媒体或账号。元数据刮削会把书名发送到豆瓣（用于搜索），不需要时可以不使用匹配功能。
@@ -229,7 +230,7 @@ flutter build ipa --release --no-codesign
 ```
 
 - **CI**：`.github/workflows/ios_build.yml`，推送到 `main` / `master` 自动构建未签名 IPA 和 APK；提交信息包含 `[skip ci]` 可跳过本次 CI。
-- **测试**：当前 265 项回归测试，覆盖 WebDAV 解析 / 认证失败 / 重定向、缓存下载 / 断点续传 / 取消 / 清单对账 / ETag / 残片版本、目录缓存过期、书库隔离、播放队列、进度恢复、安全存储、i18n 引用与占位符等。
+- **测试**：当前 279 项回归测试，覆盖 WebDAV 解析 / 认证失败 / 重定向、缓存下载 / 断点续传 / 取消 / 清单对账 / ETag / 残片版本、目录缓存过期、书库隔离、播放队列、进度恢复、安全存储、安全音频流源、i18n 引用与占位符等。
 - **产物**：`build/app/outputs/flutter-apk/app-release.apk`；CI 会把 `Runner.app` 打成 `echoread-unsigned.ipa`。
 
 ---

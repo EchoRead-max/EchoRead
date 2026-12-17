@@ -167,7 +167,9 @@ class WebDavApi {
       LogUtils.loge('WEBDAV', 'GET $hrefPath failed: $e');
       return null;
     }
-    if (response.statusCode != 200 && response.statusCode != 206) {
+    // 这里没有发 Range，正常只能是 200；206 说明服务器或代理返回了部分内容，
+    // 没有 Content-Range 可核对时不能把残图当封面。
+    if (response.statusCode != 200) {
       LogUtils.loge('WEBDAV', 'GET $hrefPath status=${response.statusCode}');
       closeBody(response);
       return null;
@@ -340,6 +342,11 @@ class WebDavApi {
 
     final entries = <WebDavEntry>[];
     for (final node in responses) {
+      // 207 允许每个资源返回各自的 status，且属性按 propstat 分组返回状态。
+      // 只收成功的资源、只读成功 propstat 里的属性：404 的条目、失败属性不能
+      // 混进目录列表，否则播放/缓存会在某一集突然失败。
+      final propSources = _propSources(node);
+      if (propSources == null) continue;
       var path = _hrefOf(node);
       if (path == null) continue;
       if (stripPrefix.isNotEmpty && path.startsWith(stripPrefix)) {
@@ -355,13 +362,14 @@ class WebDavApi {
       if (rootPath != null && rootPath != '/' && path.startsWith('$rootPath/')) {
         path = WebDavHref.normalize(path.substring(rootPath.length));
       }
-      final lengthText = _descendant(node, 'getcontentlength')?.innerText.trim();
-      final etagText = _descendant(node, 'getetag')?.innerText.trim();
-      final modifiedText = _descendant(node, 'getlastmodified')?.innerText.trim();
+      final lengthText = _propText(propSources, 'getcontentlength')?.trim();
+      final etagText = _propText(propSources, 'getetag')?.trim();
+      final modifiedText = _propText(propSources, 'getlastmodified')?.trim();
       entries.add(WebDavEntry(
         hrefPath: path,
         name: WebDavHref.nameOf(path),
-        isCollection: node.descendants.any((d) => d is XmlElement && d.name.local == 'collection'),
+        isCollection: propSources.any((source) =>
+            source.descendants.any((d) => d is XmlElement && d.name.local == 'collection')),
         contentLength: lengthText == null ? null : int.tryParse(lengthText),
         etag: etagText ?? '',
         lastModified: modifiedText ?? '',
@@ -371,13 +379,58 @@ class WebDavApi {
     return entries;
   }
 
+  /// 找出这个 response 里「可信」的属性节点。
+  ///
+  /// 没有 propstat 时用 response 自身；有 propstat 时只保留状态为 2xx 的那些。
+  /// 全部失败（如该资源 404）返回 null，调用方据此跳过条目。
+  static List<XmlElement>? _propSources(XmlElement response) {
+    final status = _directText(response, 'status');
+    if (status != null && !_isSuccessStatus(status)) return null;
+    final propstats = response.children
+        .whereType<XmlElement>()
+        .where((node) => node.name.local == 'propstat')
+        .toList();
+    if (propstats.isEmpty) return <XmlElement>[response];
+    final ok = <XmlElement>[
+      for (final propstat in propstats)
+        if (_isSuccessStatus(_directText(propstat, 'status') ?? '')) propstat,
+    ];
+    return ok.isEmpty ? null : ok;
+  }
+
+  static bool _isSuccessStatus(String status) {
+    final match = RegExp(r'\b(\d{3})\b').firstMatch(status);
+    if (match == null) return false;
+    final code = int.tryParse(match.group(1)!);
+    return code != null && code >= 200 && code < 300;
+  }
+
+  static String? _directText(XmlElement parent, String local) {
+    for (final child in parent.children.whereType<XmlElement>()) {
+      if (child.name.local == local) return child.innerText.trim();
+    }
+    return null;
+  }
+
+  static String? _propText(List<XmlElement> sources, String local) {
+    for (final source in sources) {
+      final element = _descendant(source, local);
+      if (element != null) return element.innerText.trim();
+    }
+    return null;
+  }
+
   static String? _hrefOf(XmlElement response) {
     final href = _descendant(response, 'href')?.innerText.trim() ?? '';
     return href.isEmpty ? null : WebDavHref.normalize(href);
   }
 
-  static bool _isCollection(XmlElement response) =>
-      response.descendants.any((d) => d is XmlElement && d.name.local == 'collection');
+  static bool _isCollection(XmlElement response) {
+    final sources = _propSources(response);
+    if (sources == null) return false;
+    return sources.any((source) =>
+        source.descendants.any((node) => node is XmlElement && node.name.local == 'collection'));
+  }
 
   static XmlElement? _descendant(XmlElement parent, String local) {
     for (final node in parent.descendants) {

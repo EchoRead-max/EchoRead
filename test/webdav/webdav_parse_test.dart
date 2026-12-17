@@ -117,4 +117,43 @@ void main() {
     WebDavDirCache.invalidate(serverA, path);
     expect(WebDavDirCache.get(serverA, path), isNull);
   });
+
+  test('207 里资源级 404 的条目跳过，不混进目录列表', () {
+    const body = '<?xml version="1.0" encoding="utf-8"?>'
+        '<D:multistatus xmlns:D="DAV:">'
+        '<D:response><D:href>/missing.mp3</D:href>'
+        '<D:status>HTTP/1.1 404 Not Found</D:status></D:response>'
+        '<D:response><D:href>/ok.mp3</D:href><D:propstat><D:prop>'
+        '<D:resourcetype/><D:getcontentlength>10</D:getcontentlength>'
+        '</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>'
+        '</D:multistatus>';
+    final entries = WebDavApi.parseMultiStatus(body, requestPath: '/');
+    expect(entries.map((e) => e.hrefPath), ['/ok.mp3']);
+  });
+
+  test('propstat 混合状态：只读 200 那组属性', () {
+    const body = '<?xml version="1.0" encoding="utf-8"?>'
+        '<D:multistatus xmlns:D="DAV:">'
+        '<D:response><D:href>/a.mp3</D:href>'
+        '<D:propstat><D:prop><D:getetag>"old"</D:getetag></D:prop>'
+        '<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>'
+        '<D:propstat><D:prop><D:resourcetype/><D:getcontentlength>42</D:getcontentlength>'
+        '<D:getetag>"ok"</D:getetag></D:prop>'
+        '<D:status>HTTP/1.1 200 OK</D:status></D:propstat>'
+        '</D:response></D:multistatus>';
+    final entries = WebDavApi.parseMultiStatus(body, requestPath: '/');
+    expect(entries, hasLength(1));
+    expect(entries.single.contentLength, 42);
+    expect(entries.single.etag, '"ok"');
+  });
+
+  test('所有 propstat 都失败：整个条目不可信，跳过', () {
+    const body = '<?xml version="1.0" encoding="utf-8"?>'
+        '<D:multistatus xmlns:D="DAV:">'
+        '<D:response><D:href>/a.mp3</D:href>'
+        '<D:propstat><D:prop><D:getcontentlength>9</D:getcontentlength></D:prop>'
+        '<D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>'
+        '</D:response></D:multistatus>';
+    expect(WebDavApi.parseMultiStatus(body, requestPath: '/'), isEmpty);
+  });
 }

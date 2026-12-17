@@ -166,6 +166,26 @@ void main() {
       expect(planLaunch(progress: null, cached: cached, cacheTotal: null, offline: false).useCache, isFalse);
     });
 
+    test('期望集合判定不完整时，数量够了也要联网取完整清单', () {
+      final wrong = planLaunch(
+        progress: null,
+        cached: files,
+        cacheTotal: 4,
+        cacheComplete: false,
+        offline: false,
+      );
+      expect(wrong.useCache, isFalse);
+      final right = planLaunch(
+        progress: null,
+        cached: cached,
+        cacheTotal: 4,
+        cacheComplete: true,
+        offline: false,
+      );
+      expect(right.useCache, isTrue);
+      expect(right.partial, isFalse);
+    });
+
     test('没网又什么都没缓存：让调用方去试网络，试不通就没得播', () {
       final plan = planLaunch(progress: null, cached: const [], cacheTotal: null, offline: true);
       expect(plan.useCache, isTrue);

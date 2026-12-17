@@ -34,6 +34,9 @@ class WebDavStore {
   /// 不能只显示「已保存」而把旧凭据留在系统里。
   static bool lastCredentialCleanupFailed = false;
 
+  /// 上一次 [saveConfig] 的配置 JSON 是否写盘失败。失败时不能通知界面「已保存」。
+  static bool lastConfigWriteFailed = false;
+
   // ------------------------------------------------------------ 书库身份
 
   /// 当前配置的书库隔离键（服务器/端口/根路径/账号，见 [WebDavApi.scopeKeyOf]）。
@@ -110,8 +113,16 @@ class WebDavStore {
     final prefs = SPUtils.prefs;
     if (prefs == null) return;
     try {
-      // 目标已经被更新的数据写过就不覆盖，只把旧键清掉。
-      if (prefs.getString(target) == null) await prefs.setString(target, value);
+      // 目标已经有非空数据：只清理旧键。目标为空串也视为没写过，必须重写。
+      final existing = prefs.getString(target);
+      if (existing == null || existing.isEmpty) {
+        final wrote = await prefs.setString(target, value);
+        if (!wrote) {
+          // 新数据没落盘就删旧键 = 直接丢记录。留着旧键，下次再迁。
+          LogUtils.loge('WEBDAV', 'migrate $legacyKey: write target failed, keep legacy');
+          return;
+        }
+      }
       await prefs.remove(legacyKey);
     } catch (e) {
       LogUtils.loge('WEBDAV', 'migrate $legacyKey failed: $e');
@@ -123,11 +134,21 @@ class WebDavStore {
   /// 单条记录的键（当前书库）：`base + '_' + scope`。没有配置时就是旧键名。
   static String scopedRecordKey(String baseKey) => _recordKey(baseKey);
 
+  static Future<void> _persistString(String key, String value, String what) async {
+    try {
+      final ok = await SPUtils.prefs?.setString(key, value) ?? false;
+      if (!ok) LogUtils.loge('WEBDAV', 'persist $what failed');
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'persist $what failed: $e');
+    }
+  }
+
   /// 读单条记录：先读当前书库，读不到再兼容旧版无隔离数据并搬过来。
   static String? readScopedRecord(String baseKey) => _readWithLegacy(baseKey, _recordKey(baseKey));
 
-  static void writeScopedRecord(String baseKey, String value) =>
-      SPUtils.prefs?.setString(_recordKey(baseKey), value);
+  static void writeScopedRecord(String baseKey, String value) {
+    unawaited(_persistString(_recordKey(baseKey), value, baseKey));
+  }
 
   static void removeScopedRecord(String baseKey) => _removeRecord(baseKey);
 
@@ -141,8 +162,9 @@ class WebDavStore {
     if (key == baseKey) return false;
     final legacy = prefs.getBool(baseKey) ?? false;
     if (legacy) {
-      prefs.setBool(key, true);
-      prefs.remove(baseKey);
+      unawaited(prefs.setBool(key, true).then((ok) {
+        if (ok) prefs.remove(baseKey);
+      }));
     }
     return legacy;
   }
@@ -151,8 +173,9 @@ class WebDavStore {
     final prefs = SPUtils.prefs;
     if (prefs == null) return;
     final key = _recordKey(baseKey);
-    prefs.setBool(key, value);
-    if (key != baseKey) prefs.remove(baseKey);
+    unawaited(prefs.setBool(key, value).then((ok) {
+      if (ok && key != baseKey) prefs.remove(baseKey);
+    }));
   }
 
   // ------------------------------------------------------------ 服务器配置
@@ -185,7 +208,14 @@ class WebDavStore {
           previous.username == config.username;
       if (!sameAccount) _sessionPassword = '';
     }
-    await SPUtils.prefs?.setString(_keyConfig, jsonEncode(config.toJson()));
+    lastConfigWriteFailed = false;
+    final wroteConfig = await SPUtils.prefs?.setString(_keyConfig, jsonEncode(config.toJson())) ?? false;
+    if (!wroteConfig) {
+      // 配置没落盘时不能通知「已保存」：界面会以为新地址生效了。
+      lastConfigWriteFailed = true;
+      LogUtils.loge('WEBDAV', 'save config to preferences failed');
+      return false;
+    }
     // 配置真正落盘之后再通知界面：首屏网关收到通知会立刻 loadConfig()。
     // 先通知后写盘时，首次配置会读到空配置，界面停在配置页且不会再收到通知。
     revision.value++;
@@ -212,7 +242,10 @@ class WebDavStore {
       }
       // 写进安全存储成功，或用户本来就没勾「记住密码」：配置 JSON 里的明文清空。
       decoded['password'] = '';
-      await SPUtils.prefs?.setString(_keyConfig, jsonEncode(decoded));
+      final cleared = await SPUtils.prefs?.setString(_keyConfig, jsonEncode(decoded)) ?? false;
+      if (!cleared) {
+        LogUtils.loge('WEBDAV', 'migrate legacy password: clear plaintext failed, retry next launch');
+      }
     } catch (e) {
       LogUtils.loge('WEBDAV', 'migrate legacy config password failed: $e');
     }
@@ -287,7 +320,12 @@ class WebDavStore {
     _sessionPassword = '';
     final passwordCleared = await SecureStore.delete(SecureStore.webdavPassword);
     // 先删配置再通知：和 saveConfig 同理，不能让界面在删除完成前读到旧配置。
-    await SPUtils.prefs?.remove(_keyConfig);
+    final configRemoved = await SPUtils.prefs?.remove(_keyConfig) ?? false;
+    if (!configRemoved) {
+      // 配置还在盘上：不能通知界面「已断开」，否则下次启动又连回旧服务器。
+      LogUtils.loge('WEBDAV', 'clear config from preferences failed');
+      return false;
+    }
     revision.value++;
     return passwordCleared;
   }
@@ -296,6 +334,10 @@ class WebDavStore {
 
   /// 排队的进度写盘（保序）。每笔写完才轮到下一笔，flushWrites 能等到全部落盘。
   static Future<void> _progressWrites = Future<void>.value();
+
+  /// 最近一次进度写盘是否失败（返回 false 或抛异常）。用于日志/诊断，
+  /// 不能把「flushWrites 完成」当成「一定写成功」。
+  static bool lastProgressWriteFailed = false;
 
   static void saveProgress(WebDavProgress progress, {String? scopeKey}) {
     final prefs = SPUtils.prefs;
@@ -306,8 +348,11 @@ class WebDavStore {
     // 通过 [flushWrites] 把没写完的进度真正落盘再走。
     _progressWrites = _progressWrites.then((_) async {
       try {
-        await prefs.setString(key, value);
+        final wrote = await prefs.setString(key, value);
+        lastProgressWriteFailed = !wrote;
+        if (!wrote) LogUtils.loge('WEBDAV', 'save progress returned false for $key');
       } catch (e) {
+        lastProgressWriteFailed = true;
         LogUtils.loge('WEBDAV', 'save progress failed: $e');
       }
     });
@@ -344,7 +389,8 @@ class WebDavStore {
     _progressWrites = _progressWrites.then((_) async {
       try {
         final prefs = SPUtils.prefs;
-        await prefs?.remove(key);
+        final removed = await prefs?.remove(key) ?? false;
+        if (!removed) LogUtils.loge('WEBDAV', 'clear progress returned false for $key');
         if (scope == current) {
           final legacy = '$_progressPrefix$bookPath';
           if (legacy != key) await prefs?.remove(legacy);
@@ -519,14 +565,15 @@ class WebDavStore {
   }
 
   static void saveLastPlaying({required String bookPath, required String bookName}) {
-    SPUtils.prefs?.setString(
+    unawaited(_persistString(
       _recordKey(_keyLastPlaying),
       jsonEncode({
         'bookPath': bookPath,
         'bookName': bookName,
         'updatedAt': DateTime.now().toIso8601String(),
       }),
-    );
+      _keyLastPlaying,
+    ));
   }
 
   /// 返回 `{bookPath, bookName}`；没有记录时为 null。
@@ -555,7 +602,7 @@ class WebDavStore {
 
   /// 睡眠定时停下时记一笔：停在哪儿、定时是从哪儿开始的。只有最近这一次。
   static void saveSleepStop(WebDavSleepStop stop) {
-    SPUtils.prefs?.setString(_recordKey(_keySleepStop), jsonEncode(stop.toJson()));
+    unawaited(_persistString(_recordKey(_keySleepStop), jsonEncode(stop.toJson()), _keySleepStop));
   }
 
   static WebDavSleepStop? loadSleepStop() {

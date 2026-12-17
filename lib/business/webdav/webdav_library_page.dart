@@ -550,7 +550,8 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
   Future<void> _downloadBook(ShelfBook book, {int? limit}) async {
     final config = _config;
     if (config == null || _pendingDownloads.contains(book.path)) return;
-    if (WebDavCacheManager.isDownloading(book.path, scopeKey: WebDavApi(config).scopeKey)) return;
+    // 正在自动预取这本书时也要允许手动追加：downloadBook 会把新范围并进
+    // 现有任务（只会变大，不会把已排的集数缩小），不能在这里静默丢掉点击。
     setState(() => _pendingDownloads.add(book.path));
     try {
       // 整本书的清单（多碟、上下册的书会把子文件夹连起来），不是只看第一层。

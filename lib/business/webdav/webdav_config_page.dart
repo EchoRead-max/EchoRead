@@ -128,6 +128,11 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
     }
     final stored = await WebDavStore.saveConfig(config);
     if (!mounted) return;
+    if (WebDavStore.lastConfigWriteFailed) {
+      // 配置 JSON 没落盘：留在本页重试，不能显示已保存/直接返回书架。
+      ToastUtils.showError(context, 'webdav.config_save_failed'.tr());
+      return;
+    }
     if (!stored) {
       // 密码没进钥匙串：本次运行还能用，但重启后要重输，不能显示「已保存」。
       ToastUtils.showError(context, 'webdav.password_not_stored'.tr());

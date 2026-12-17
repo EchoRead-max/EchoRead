@@ -40,7 +40,12 @@ class WebDavCacheEvent {
 
 /// 一本书的缓存情况。
 class WebDavCacheSummary {
-  const WebDavCacheSummary({required this.cached, required this.total, this.partialBytes = 0});
+  const WebDavCacheSummary({
+    required this.cached,
+    required this.total,
+    this.partialBytes = 0,
+    this.complete,
+  });
 
   /// 已经缓存完整的文件数。
   final int cached;
@@ -50,7 +55,11 @@ class WebDavCacheSummary {
 
   final int partialBytes;
 
-  bool get isComplete => total != null && cached >= total!;
+  /// 清单里记了「这本书应该有哪些文件」时，按路径集合算出的完整性。
+  /// null 表示旧版清单没有期望集合，只能退回按数量判断。
+  final bool? complete;
+
+  bool get isComplete => complete ?? (total != null && cached >= total!);
 }
 
 /// 下载任务为什么还没在传。
@@ -110,8 +119,11 @@ class WebDavCachedBook {
   /// 整本书的文件数；清单里没记过时为 null。
   final int? total;
 
+  /// 按清单里记录的期望文件集合算出的完整性；旧版清单为 null。
+  final bool? complete;
+
   /// 整本都在本地了。
-  bool get isComplete => total != null && fileCount >= total!;
+  bool get isComplete => complete ?? (total != null && fileCount >= total!);
 
   const WebDavCachedBook({
     required this.bookPath,
@@ -122,6 +134,7 @@ class WebDavCachedBook {
     this.scopeKey,
     this.partialBytes = 0,
     this.total,
+    this.complete,
   });
 }
 
@@ -230,7 +243,7 @@ class _DownloadJob {
 class WebDavCacheManager {
   WebDavCacheManager._();
 
-  static const int _manifestVersion = 2;
+  static const int _manifestVersion = 3;
   static const String _manifestName = 'manifest.json';
   static const String _manifestTmpName = 'manifest.json.tmp';
   static const String _partSuffix = '.part';
@@ -246,7 +259,8 @@ class WebDavCacheManager {
   static const Duration _stallTimeout = Duration(seconds: 45);
 
   /// 开下载前要求的最小剩余空间：给系统、其它 App 和清单留的余量。
-  static const int _minFreeReserveBytes = 200 * 1024 * 1024;
+  @visibleForTesting
+  static int minFreeReserveBytes = 200 * 1024 * 1024;
 
   /// 续传前把残片截到这个粒度的整数倍，丢掉上次被杀时可能没写完整的尾巴。
   static const int _resumeBlock = 256 * 1024;
@@ -452,12 +466,12 @@ class WebDavCacheManager {
     try {
       final dir = await existingBookDir(bookPath, scopeKey: scopeKey);
       if (dir == null) return null;
-      final total = (await _readManifest(dir))?['total'];
-      final scan = await _scan(dir);
+      final reconciled = await _reconcile(dir, bookPath);
       return WebDavCacheSummary(
-        cached: scan.files.length,
-        total: total is int ? total : null,
-        partialBytes: scan.partialBytes,
+        cached: reconciled.files.length,
+        total: reconciled.total,
+        partialBytes: reconciled.partialBytes,
+        complete: reconciled.complete,
       );
     } catch (e) {
       LogUtils.loge('WEBDAV', 'cacheSummaryOf failed: $e');
@@ -475,7 +489,17 @@ class WebDavCacheManager {
       if (manifest == null) return null;
       final files = _filesOf(manifest);
       final total = manifest['total'];
-      return WebDavCacheSummary(cached: files.length, total: total is int ? total : null, partialBytes: 0);
+      final expected = manifest['expected'];
+      final complete = expected is List
+          ? expected.isNotEmpty &&
+              expected.every((path) => path is String && path.isNotEmpty && files.containsKey(path))
+          : null;
+      return WebDavCacheSummary(
+        cached: files.length,
+        total: total is int ? total : null,
+        partialBytes: 0,
+        complete: complete,
+      );
     } catch (e) {
       LogUtils.loge('WEBDAV', 'cachedManifestCountOf failed: $e');
       return null;
@@ -534,8 +558,9 @@ class WebDavCacheManager {
     String bookPath,
     String bookName,
     Map<String, Map<String, dynamic>> files,
-    int? total,
-  ) async {
+    int? total, {
+    required List<String> expected,
+  }) async {
     try {
       final target = File(_join(dir.path, _manifestName));
       final tmp = File(_join(dir.path, _manifestTmpName));
@@ -546,14 +571,22 @@ class WebDavCacheManager {
           'bookPath': bookPath,
           'bookName': bookName,
           'updatedAt': DateTime.now().toIso8601String(),
-          // 整本多少个文件：下次启动时凭它判断缓存是不是完整的，完整就不用联网了。
-          'total': total,
+          // 整本多少个文件 + 期望的相对路径集合：只比数量会把「换了文件但数量
+          // 相同」误判成完整，必须按路径身份判断。
+          'total': total == null || expected.length > total ? expected.length : total,
+          'expected': expected,
           'files': files,
         }),
         flush: true,
       );
-      if (await target.exists()) await target.delete();
-      await tmp.rename(target.path);
+      // iOS/Android 上 rename 对已存在的目标是原子替换；不能先删旧文件再改名，
+      // 否则删完/改名之间被杀掉会新旧清单都没有。Windows 等平台才退回先删后改名。
+      try {
+        await tmp.rename(target.path);
+      } on FileSystemException {
+        if (await target.exists()) await target.delete();
+        await tmp.rename(target.path);
+      }
     } catch (e) {
       LogUtils.loge('WEBDAV', 'write manifest failed: $e');
     }
@@ -572,7 +605,14 @@ class WebDavCacheManager {
   /// 清单里有、磁盘上没有的（系统回收了缓存）不算数——不然离线时列表里有、一点
   /// 播放却报错。磁盘上有、清单里没有的（清单丢了或写坏了）按实际文件补回来。
   /// 旧版清单以文件名为键、另存了原始路径，这里换算成相对路径。
-  static Future<({Map<String, Map<String, dynamic>> files, int? total, bool upToDate})> _reconcile(
+  static Future<({
+    Map<String, Map<String, dynamic>> files,
+    int? total,
+    Set<String>? expected,
+    bool? complete,
+    int partialBytes,
+    bool upToDate,
+  })> _reconcile(
     Directory dir,
     String bookPath,
   ) async {
@@ -605,15 +645,25 @@ class WebDavCacheManager {
     });
     final total = manifest?['total'];
     final totalValue = total is int ? total : null;
+    final rawExpected = manifest?['expected'];
+    final expected = rawExpected is List
+        ? <String>{
+            for (final path in rawExpected)
+              if (path is String && path.isNotEmpty) path,
+          }
+        : null;
+    final complete = expected == null
+        ? null
+        : expected.isNotEmpty && expected.every(result.containsKey);
+    final samePaths = result.length == recorded.length && result.keys.every(recorded.containsKey);
     return (
       files: result,
       total: totalValue,
-      // 清单丢了、还是旧版的、或者和磁盘对不上：跑完这一轮要重新写一份。
-      upToDate: !legacy &&
-          manifest?['bookName'] is String &&
-          manifest?['files'] is Map &&
-          (manifest?['files'] as Map).length == result.length &&
-          totalValue != null,
+      expected: expected,
+      complete: complete,
+      partialBytes: scan.partialBytes,
+      // 清单丢了、还是旧版的、期望集合缺失、或者和磁盘对不上：跑完这一轮要重写。
+      upToDate: !legacy && expected != null && samePaths && totalValue != null,
     );
   }
 
@@ -649,10 +699,15 @@ class WebDavCacheManager {
     try {
       final dir = await existingBookDir(bookPath, scopeKey: scopeKey);
       if (dir == null) return const [];
-      final cached = (await _reconcile(dir, bookPath)).files;
+      final reconciled = await _reconcile(dir, bookPath);
+      final cached = reconciled.files;
+      final expected = reconciled.expected;
       return [
         for (final relPath in orderRelPaths(cached.keys))
-          WebDavEntry.under(bookPath, relPath, size: cached[relPath]?['size']),
+          // 有期望集合时只认清单里登记过的文件：旧缓存残留、孤立文件不能混进
+          // 离线播放列表，否则会把它们当成「整本书」的一集。
+          if (expected == null || expected.contains(relPath))
+            WebDavEntry.under(bookPath, relPath, size: cached[relPath]?['size']),
       ];
     } catch (e) {
       LogUtils.loge('WEBDAV', 'loadCachedEntries failed: $e');
@@ -745,6 +800,11 @@ class WebDavCacheManager {
         final pathInManifest = manifest?['bookPath'];
         final nameInManifest = manifest?['bookName'];
         final total = manifest?['total'];
+        final expected = manifest?['expected'];
+        final complete = expected is List
+            ? expected.isNotEmpty &&
+                expected.every((path) => path is String && path.isNotEmpty && scan.files.containsKey(path))
+            : null;
         // 目录是否在某个书库的 scope 子目录下（旧版平铺的没有）。
         final parentName = _baseName(dir.parent.path);
         result.add(WebDavCachedBook(
@@ -758,6 +818,7 @@ class WebDavCacheManager {
           totalBytes: scan.files.values.fold(0, (sum, size) => sum + size),
           partialBytes: scan.partialBytes,
           total: total is int ? total : null,
+          complete: complete,
         ));
       } catch (e) {
         LogUtils.loge('WEBDAV', 'listCachedBooks: ${dir.path}: $e');
@@ -1338,6 +1399,9 @@ class WebDavCacheManager {
   static Future<_RunOutcome> _run(_DownloadJob job) async {
     final bookPath = job.bookPath;
     final files = job.files;
+    // 这一份清单就是「这本书应该有哪些文件」的身份集合：完整性按路径集合判断，
+    // 不能只看文件数量（数量相同但换了集数的缓存不是完整书）。
+    final expectedPaths = <String>[for (final entry in files) entry.relPathUnder(bookPath)];
     void watchNetwork() {
       if (!_isRunnable(job)) job.abort(_AbortReason.interrupted);
     }
@@ -1351,16 +1415,48 @@ class WebDavCacheManager {
 
       final reconciled = await _reconcile(dir, bookPath);
       final recorded = reconciled.files;
+
+      // 先算实际下载范围：空间预检只能按这一轮真正要下的文件算，不能按整本
+      // （自动预取几集、手动「接下来 50 集」都不该被整本书的大小挡住）。
+      final start = _clampIndex(job.priorityStartIndex, files.length);
+      final ahead = job.manual ? null : job.autoAhead;
+      final List<int> order;
+      if (ahead != null) {
+        // 自动缓存只预取当前集之后的几集：当前集正在流式播放，不重复下载；
+        // 已经听过的集也不再回补。
+        final end = math.min(start + 1 + ahead, files.length);
+        order = <int>[for (var i = start + 1; i < end; i++) i];
+      } else {
+        // 手动缓存：从当前/上次听到的集往后，最多 limit 集；不再回头补前面的。
+        final limit = job.manualLimit;
+        final end = limit == null || limit <= 0 ? files.length : math.min(start + limit, files.length);
+        order = <int>[for (var i = start; i < end; i++) i];
+      }
+
       // 空间不够就别开传：写到一半 ENOSPC 会留下残片、还可能拖垮系统。
-      // 未知长度按 0 算（只能靠写入失败兜底），已知长度按剩余待下字节估算。
+      // 只算 order 里真正要写的字节：已缓存且版本没变的跳过，有可续传残片的
+      // 只算剩余部分。
       final free = await StorageSpace.freeBytes();
       if (free != null) {
         var need = 0;
-        for (final entry in files) {
-          if (recorded.containsKey(entry.relPathUnder(bookPath))) continue;
-          need += entry.contentLength ?? 0;
+        for (final index in order) {
+          final entry = files[index];
+          final relPath = entry.relPathUnder(bookPath);
+          final target = File(localFilePath(dir, relPath));
+          final meta = recorded[relPath];
+          if (meta != null && _sameAsListed(meta, entry) && await target.exists()) continue;
+          final expectedBytes = entry.contentLength ?? 0;
+          final part = File('${target.path}$_partSuffix');
+          if (expectedBytes > 0 &&
+              await part.exists() &&
+              _partVersionMatches(await _readPartMeta(part), entry, expectedBytes)) {
+            final length = await part.length();
+            need += expectedBytes > length ? expectedBytes - length : 0;
+          } else {
+            need += expectedBytes;
+          }
         }
-        if (free < need + _minFreeReserveBytes) {
+        if (free < need + minFreeReserveBytes) {
           LogUtils.logw('WEBDAV', 'low storage: free=$free need=$need, defer $bookPath');
           // 手动缓存是用户明确点的：提示一次，别让它无声无息地停住。
           if (job.manual && !job.storageWarned) {
@@ -1382,20 +1478,6 @@ class WebDavCacheManager {
       var manifestStale = !(reconciled.upToDate && total == reconciled.total);
       var filesSinceManifest = 0;
       var lastManifestWrite = DateTime.now();
-      final start = _clampIndex(job.priorityStartIndex, files.length);
-      final ahead = job.manual ? null : job.autoAhead;
-      final List<int> order;
-      if (ahead != null) {
-        // 自动缓存只预取当前集之后的几集：当前集正在流式播放，不重复下载；
-        // 已经听过的集也不再回补。
-        final end = math.min(start + 1 + ahead, files.length);
-        order = <int>[for (var i = start + 1; i < end; i++) i];
-      } else {
-        // 手动缓存：从当前/上次听到的集往后，最多 limit 集；不再回头补前面的。
-        final limit = job.manualLimit;
-        final end = limit == null || limit <= 0 ? files.length : math.min(start + limit, files.length);
-        order = <int>[for (var i = start; i < end; i++) i];
-      }
       final api = WebDavApi(job.config);
       var done = 0;
       for (final entry in files) {
@@ -1454,7 +1536,14 @@ class WebDavCacheManager {
           if (filesSinceManifest >= 10 ||
               now.difference(lastManifestWrite) >= const Duration(seconds: 5)) {
             if (await dir.exists()) {
-              await _writeManifest(dir, bookPath, job.bookName, recorded, total);
+              await _writeManifest(
+                dir,
+                bookPath,
+                job.bookName,
+                recorded,
+                total,
+                expected: expectedPaths,
+              );
               filesSinceManifest = 0;
               lastManifestWrite = now;
               manifestStale = false;
@@ -1473,7 +1562,14 @@ class WebDavCacheManager {
       // 中断/取消时也尽量落一次清单（目录已经没了就跳过）：保住已下文件的 ETag，
       // 下次续传不用退回只比长度。
       if (manifestStale && recorded.isNotEmpty && await dir.exists()) {
-        await _writeManifest(dir, bookPath, job.bookName, recorded, total);
+        await _writeManifest(
+          dir,
+          bookPath,
+          job.bookName,
+          recorded,
+          total,
+          expected: expectedPaths,
+        );
       }
     } catch (e) {
       LogUtils.loge('WEBDAV', 'download failed for $bookPath: $e');
@@ -2008,6 +2104,7 @@ class WebDavCacheManager {
     _playingKey = null;
     _lastLimitCheck = DateTime.fromMillisecondsSinceEpoch(0);
     retryDelays = _retryDelays;
+    minFreeReserveBytes = 200 * 1024 * 1024;
   }
 }
 

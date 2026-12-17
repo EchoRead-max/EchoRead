@@ -112,6 +112,62 @@ void main() {
     if (await temp.exists()) await temp.delete(recursive: true);
   });
 
+  test('完整性按期望文件集合判断：数量相同但换了文件不算完整', () async {
+    final dir = await scopedDir();
+    await dir.create(recursive: true);
+    for (final relPath in ['a.mp3', 'c.mp3', 'd.mp3']) {
+      await File(WebDavCacheManager.localFilePath(dir, relPath)).writeAsBytes(bytes(1024, relPath.hashCode));
+    }
+    await File('${dir.path}${Platform.pathSeparator}manifest.json').writeAsString(jsonEncode({
+      'v': 3,
+      'bookPath': book,
+      'bookName': 'book',
+      'updatedAt': DateTime.now().toIso8601String(),
+      'total': 3,
+      'expected': ['a.mp3', 'b.mp3', 'c.mp3'],
+      'files': {
+        'a.mp3': {'size': 1024},
+        'c.mp3': {'size': 1024},
+        'd.mp3': {'size': 1024},
+      },
+    }));
+
+    final summary = (await WebDavCacheManager.cacheSummaryOf(book, scopeKey: WebDavApi(config).scopeKey))!;
+    expect(summary.cached, 3);
+    expect(summary.isComplete, isFalse, reason: '期望的 b.mp3 不在磁盘上');
+    final cached = await WebDavCacheManager.loadCachedEntries(book, scopeKey: WebDavApi(config).scopeKey);
+    expect(cached.map((entry) => entry.relPathUnder(book)), ['a.mp3', 'c.mp3'],
+        reason: '不在期望集合里的 d.mp3 不能混进离线列表');
+  });
+
+  test('空间预检只按实际预取范围算：整本放不下但窗口放得下时照常下', () async {
+    WebDavNetwork.status.value = WebDavNetworkType.wifi;
+    WebDavCacheManager.minFreeReserveBytes = 1024 * 1024;
+    // 整本 100 集 × 100KB = 10MB；窗口 5 集 = 500KB。
+    final entries = [for (var i = 0; i < 100; i++) WebDavEntry.under(book, 's$i.mp3', size: 100 * 1024)];
+    for (var i = 0; i < 100; i++) {
+      dav.files['$book/s$i.mp3'] = bytes(100 * 1024, 200 + i);
+    }
+    // 预留 1MB 之后只剩 1MB：够窗口，不够整本。旧逻辑会按整本 10MB 直接放弃。
+    StorageSpace.debugFreeBytesOverride = () async => 2 * 1024 * 1024;
+    final done = nextFinished(book);
+    WebDavCacheManager.downloadBook(
+      config: config,
+      bookPath: book,
+      bookName: 'book',
+      files: entries,
+      priorityStartIndex: 0,
+      priority: true,
+      autoAhead: 5,
+    );
+    final event = await done.future.timeout(const Duration(seconds: 30));
+    expect(event.failed, 0);
+
+    final dir = await bookDir();
+    final cached = await WebDavCacheManager.cachedFilesIn(dir);
+    expect(cached.keys.toSet(), {'s1.mp3', 's2.mp3', 's3.mp3', 's4.mp3', 's5.mp3'});
+  });
+
   test('多碟的书按目录结构落盘，离线重建的顺序和在线一致，同名文件互不覆盖', () async {
     final entries = discEntries(); // 故意乱序传进去
     final done = nextFinished(book);
