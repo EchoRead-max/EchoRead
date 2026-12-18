@@ -89,6 +89,18 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
   }
 
+  testWidgets('无播放内容时: 迷你播放条不渲染内容、不占位', (tester) async {
+    usePhoneSize(tester);
+    await pumpApp(tester);
+
+    // 无内容时组件退化为零尺寸，不占底栏上方空间。
+    expect(tester.getSize(find.byType(WebDavMiniPlayer)).height, 0);
+    expect(
+      find.descendant(of: find.byType(WebDavMiniPlayer), matching: find.byType(LinearProgressIndicator)),
+      findsNothing,
+    );
+  });
+
   testWidgets('有书载入时: 迷你播放条是贴底的小条, 不遮挡顶栏/视图切换/书名', (tester) async {
     usePhoneSize(tester);
     await loadBook(tester);
@@ -97,10 +109,16 @@ void main() {
     final mini = tester.getRect(find.byType(WebDavMiniPlayer));
     final appBar = tester.getRect(find.byType(AppBar));
     final book = tester.getRect(find.text('测试书').first);
+    final navIcon = tester.getRect(find.byIcon(Icons.settings_rounded));
 
-    // 播放条：贴底、不到 120pt 高。
+    // 播放条：在五 Tab 底栏上方、不到 120pt 高。
     expect(mini.height, lessThan(120), reason: '迷你播放条被撑高了（整屏幕布）');
-    expect(mini.bottom, closeTo(932, 0.5), reason: '迷你播放条应贴着屏幕底部');
+    expect(mini.bottom, lessThanOrEqualTo(navIcon.top + 1), reason: '迷你播放条应在 Tab 栏上方，不能盖住底栏');
+    // 顶部 2px 细进度线在播放条内部。
+    final line = tester.widget<LinearProgressIndicator>(
+      find.descendant(of: find.byType(WebDavMiniPlayer), matching: find.byType(LinearProgressIndicator)),
+    );
+    expect(line.minHeight, 2);
     // 播放条不能压住任何书架内容。
     expect(mini.overlaps(appBar), isFalse, reason: '迷你播放条盖住了顶栏');
     expect(mini.overlaps(book), isFalse, reason: '迷你播放条盖住了书名');

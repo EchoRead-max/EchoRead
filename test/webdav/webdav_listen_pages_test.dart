@@ -236,7 +236,7 @@ void main() {
       expect(find.text('webdav.history_title'), findsOneWidget);
       expect(find.text('webdav.today'), findsOneWidget);
       expect(find.text('webdav.yesterday'), findsOneWidget);
-      expect(find.byIcon(Icons.play_circle_outline_rounded), findsNWidgets(2));
+      expect(find.byIcon(Icons.play_arrow_rounded), findsNWidgets(2));
       // 书名用的是文件夹名里认出来的
       expect(find.text('测试书'), findsNWidgets(2));
 
@@ -244,7 +244,7 @@ void main() {
       await tester.drag(find.byType(Dismissible).first, const Offset(-800, 0));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
-      expect(find.byIcon(Icons.play_circle_outline_rounded), findsOneWidget);
+      expect(find.byIcon(Icons.play_arrow_rounded), findsOneWidget);
 
       // 清空
       await tester.tap(find.byIcon(Icons.delete_sweep_outlined));
