@@ -33,12 +33,12 @@ class WebDavSleepSheet extends StatelessWidget {
                 children: [
                   Row(
                     children: [
-                      Icon(Icons.nights_stay_rounded, color: primary),
+                      AppIconBox(icon: Icons.nights_stay_rounded, color: primary, size: 42),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
                           'webdav.sleep_title'.tr(),
-                          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+                          style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
                         ),
                       ),
                       if (active)
@@ -99,7 +99,7 @@ class WebDavSleepSheet extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(vertical: 14),
         decoration: BoxDecoration(
-          color: isLast ? AppUi.tint(context, primary, 0.12) : AppUi.fillColor(context),
+          color: isLast ? AppUi.primaryContainer(context) : AppUi.fillColor(context),
           borderRadius: BorderRadius.circular(14),
           border: isLast ? Border.all(color: primary.withValues(alpha: 0.55)) : null,
         ),
@@ -141,7 +141,7 @@ class WebDavSleepSheet extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
         decoration: BoxDecoration(
-          color: selected ? AppUi.tint(context, primary, 0.12) : AppUi.fillColor(context),
+          color: selected ? AppUi.primaryContainer(context) : AppUi.fillColor(context),
           borderRadius: BorderRadius.circular(14),
         ),
         child: Row(

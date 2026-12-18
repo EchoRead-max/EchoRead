@@ -37,14 +37,14 @@ class _PlayerState extends State<Player> {
   static const List<LoopMode> _loopModes = [LoopMode.off, LoopMode.all, LoopMode.one];
 
   /// 封面下面的歌名 + 书名那一块的高度（歌名最多两行）。
-  static const double _infoHeight = 116;
+  static const double _infoHeight = 100;
 
   /// 进度条 + 两排控件 + 底部留白的高度。
-  static const double _bottomHeight = 309;
+  static const double _bottomHeight = 300;
 
-  /// 竖屏时正文最少要这么高（封面已经缩到最小的 120）；再矮（横屏、老款小屏）
+  /// 竖屏时正文最少要这么高（3:4 封面缩到最小宽 120，即高 160）；再矮（横屏、老款小屏）
   /// 就换成「封面在左、控件在右」的紧凑排法，免得挤出一屏。
-  static const double _minPortraitHeight = 120 + _infoHeight + _bottomHeight;
+  static const double _minPortraitHeight = 160 + _infoHeight + _bottomHeight;
 
   /// 这两个在 build 里跟着流更新，只给「次要操作」那一排用。
   double _speed = 1.0;
@@ -236,7 +236,7 @@ class _PlayerState extends State<Player> {
             icon: active ? Icons.nights_stay_rounded : Icons.nights_stay_outlined,
             text: chapterArmed
                 ? 'webdav.sleep_chapter_short'.tr()
-                : (left != null ? AppUi.formatDuration(left) : ''),
+                : (left != null ? AppUi.formatDuration(left) : 'player.sleep_short'.tr()),
             tooltip: 'webdav.sleep_title'.tr(),
             selected: active,
             onTap: () => WebDavSleepSheet.show(context),
@@ -256,6 +256,7 @@ class _PlayerState extends State<Player> {
             (settings.outroEnabled && settings.outroSeconds > 0));
     return PlayerSecondaryButton(
       icon: Icons.content_cut_rounded,
+      text: 'player.skip_short'.tr(),
       tooltip: 'player.skip_title'.tr(),
       selected: active,
       onTap: () => PlayerSkipSheet.show(context),
@@ -314,21 +315,11 @@ class _PlayerState extends State<Player> {
             builder: (context, snapshot) {
               final tag = snapshot.data?.currentSource?.tag;
               final album = tag is MediaItem ? (tag.album?.trim() ?? '') : '';
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'player.now_playing'.tr(),
-                    style: TextStyle(fontSize: 11, letterSpacing: 1.2, color: Colors.white.withValues(alpha: 0.55)),
-                  ),
-                  if (album.isNotEmpty)
-                    Text(
-                      album,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: Colors.white),
-                    ),
-                ],
+              return Text(
+                album.isEmpty ? 'player.now_playing'.tr() : album,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: Colors.white),
               );
             },
           ),
@@ -451,15 +442,22 @@ class _PlayerState extends State<Player> {
       return _buildCompact(context, item: item, playing: playing, playState: playState, maxHeight: maxHeight, maxWidth: maxWidth);
     }
     // 封面以外还要放标题、进度条、两排控件；小屏（SE 这类 667pt 高的）放不下大封面，
-    // 按剩下的高度缩。
-    final coverSide = math.min((maxWidth - 72).clamp(120.0, 300.0), (maxHeight - _infoHeight - _bottomHeight).clamp(120.0, 300.0));
+    // 按剩下的高度缩。封面为 3:4：宽度上限约 280，高度随之。
+    final coverSide = math.min(
+      (maxWidth - 72).clamp(120.0, 280.0),
+      ((maxHeight - _infoHeight - _bottomHeight) * 3 / 4).clamp(120.0, 280.0),
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(28, 0, 28, 0),
       child: Column(
         children: [
           Expanded(
             child: Center(
-              child: PlayerCoverInfoSection(mediaItem: item, playing: playing, coverSide: coverSide),
+              // 系统字号放大时整块等比缩小，封面与标题不挤爆一屏。
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: PlayerCoverInfoSection(mediaItem: item, playing: playing, coverSide: coverSide),
+              ),
             ),
           ),
           const SizedBox(height: 22),
@@ -482,16 +480,16 @@ class _PlayerState extends State<Player> {
     required double maxWidth,
   }) {
     final bottom = MediaQuery.paddingOf(context).bottom;
-    final coverSide = (maxHeight - 16 - bottom).clamp(96.0, 220.0);
+    final coverWidth = ((maxHeight - 16 - bottom) * 3 / 4).clamp(96.0, 220.0);
     final secondary = Colors.white.withValues(alpha: 0.55);
     return Padding(
       padding: EdgeInsets.fromLTRB(20, 8, 20, 8 + bottom),
       child: Row(
         children: [
           SizedBox(
-            width: coverSide,
-            height: coverSide,
-            child: PlayerCoverInfoSection(mediaItem: item, playing: playing, coverSide: coverSide, showInfo: false),
+            width: coverWidth,
+            height: coverWidth * 4 / 3,
+            child: PlayerCoverInfoSection(mediaItem: item, playing: playing, coverSide: coverWidth, showInfo: false),
           ),
           const SizedBox(width: 20),
           Expanded(
@@ -506,7 +504,7 @@ class _PlayerState extends State<Player> {
                     playerTrackName(item),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 17, height: 1.3, fontWeight: FontWeight.w700, color: Colors.white),
+                    style: const TextStyle(fontSize: 20, height: 1.3, fontWeight: FontWeight.w700, color: Colors.white),
                   ),
                   const SizedBox(height: 4),
                   Text(
@@ -537,13 +535,13 @@ class _PlayerBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final top = Color.lerp(accent, const Color(0xFF0D0F14), 0.7)!;
+    final top = Color.lerp(accent, const Color(0xFF101115), 0.82)!;
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
-          colors: [top, const Color(0xFF12141A), const Color(0xFF0A0B0E)],
+          colors: [top, const Color(0xFF121318), const Color(0xFF0A0B0E)],
           stops: const [0, 0.52, 1],
         ),
       ),
@@ -553,12 +551,12 @@ class _PlayerBackground extends StatelessWidget {
             top: -140,
             left: -70,
             right: -70,
-            height: 440,
+            height: 400,
             child: DecoratedBox(
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 gradient: RadialGradient(
-                  colors: [accent.withValues(alpha: 0.3), accent.withValues(alpha: 0)],
+                  colors: [accent.withValues(alpha: 0.22), accent.withValues(alpha: 0)],
                 ),
               ),
             ),

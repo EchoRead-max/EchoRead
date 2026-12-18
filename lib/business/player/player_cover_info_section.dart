@@ -109,25 +109,26 @@ class _PlayerCoverInfoSectionState extends State<PlayerCoverInfoSection>
               ),
               child: Container(
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(28),
+                  borderRadius: BorderRadius.circular(24),
                   boxShadow: [
                     BoxShadow(color: Colors.black.withValues(alpha: 0.5), blurRadius: 44, offset: const Offset(0, 26)),
                   ],
                 ),
-                child: ClipRRect(borderRadius: BorderRadius.circular(28), child: AspectRatio(aspectRatio: 1, child: cover)),
+                // 3:4 竖版大封面：参考播放页的核心比例。
+                child: ClipRRect(borderRadius: BorderRadius.circular(24), child: AspectRatio(aspectRatio: 3 / 4, child: cover)),
               ),
             ),
           ),
         ),
         ),
         if (widget.showInfo) ...[
-        const SizedBox(height: 36),
+        const SizedBox(height: 24),
         Text(
           trackName,
           maxLines: 2,
           textAlign: TextAlign.center,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 21, height: 1.3, fontWeight: FontWeight.w700, color: Colors.white),
+          style: const TextStyle(fontSize: 24, height: 1.3, fontWeight: FontWeight.w700, color: Colors.white),
         ),
         const SizedBox(height: 8),
         Text(

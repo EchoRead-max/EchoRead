@@ -160,6 +160,11 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
     WebDavStore.clearShelf();
     final credentialsCleared = await WebDavStore.clearConfig();
     if (!mounted) return;
+    if (WebDavStore.lastConfigDeleteFailed) {
+      // 配置还在本机存储里：不能当已断开/直接返回，否则下次启动又连回旧服务器。
+      ToastUtils.showError(context, 'webdav.disconnect_failed'.tr());
+      return;
+    }
     if (!credentialsCleared) {
       // 配置已经删掉，但钥匙串/Keystore 里的旧密码可能还在：必须如实提示。
       ToastUtils.showError(context, 'webdav.disconnect_credential_failed'.tr());
@@ -177,7 +182,9 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.server_page_title'.tr()),
+        toolbarHeight: 64,
+        titleSpacing: AppUi.gutter,
+        title: Text('webdav.server_page_title'.tr(), style: AppUi.pageTitleStyle(context)),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(AppUi.gutter, 4, AppUi.gutter, 32),
@@ -189,18 +196,25 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
                 _buildSchemeSelector(context),
                 if (_scheme == WebDavConfig.schemeHttp) ...[
                   const SizedBox(height: 10),
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Icon(Icons.warning_amber_rounded, size: 16, color: AppUi.warning(context)),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          'webdav.http_warning'.tr(),
-                          style: TextStyle(fontSize: 12, height: 1.45, color: AppUi.warning(context)),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: AppUi.tint(context, AppUi.warning(context), 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(Icons.warning_amber_rounded, size: 16, color: AppUi.warning(context)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            'webdav.http_warning'.tr(),
+                            style: TextStyle(fontSize: 12, height: 1.45, color: AppUi.warning(context)),
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ],
                 const SizedBox(height: 14),
@@ -262,9 +276,14 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
                 const SizedBox(height: 6),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  activeThumbColor: Theme.of(context).colorScheme.primary,
-                  title: Text('webdav.remember_password'.tr(), style: TextStyle(fontSize: 14.5, color: AppUi.textPrimary(context))),
-                  subtitle: Text('webdav.remember_password_sub'.tr(), style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context))),
+                  title: Text(
+                    'webdav.remember_password'.tr(),
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                  ),
+                  subtitle: Text(
+                    'webdav.remember_password_sub'.tr(),
+                    style: TextStyle(fontSize: 13, height: 1.35, color: AppUi.textSecondary(context)),
+                  ),
                   value: _rememberPassword,
                   onChanged: (value) => setState(() => _rememberPassword = value),
                 ),
@@ -328,7 +347,9 @@ class _WebDavConfigPageState extends State<WebDavConfigPage> {
                         style: TextStyle(
                           fontSize: 13.5,
                           fontWeight: _scheme == scheme ? FontWeight.w700 : FontWeight.w500,
-                          color: _scheme == scheme ? AppUi.textPrimary(context) : AppUi.textTertiary(context),
+                          color: _scheme == scheme
+                              ? Theme.of(context).colorScheme.primary
+                              : AppUi.textTertiary(context),
                         ),
                       ),
                     ],

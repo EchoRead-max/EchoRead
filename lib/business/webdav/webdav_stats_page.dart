@@ -13,7 +13,10 @@ enum _Range { day, week, month, year }
 /// 日历本身就是筛选器：日模式下点哪天看哪天；周模式下点哪天就选中那一周；
 /// 月模式在一年的十二个月里挑；年模式按年看。下面的合计、柱状图、书目都跟着选中的范围变。
 class WebDavStatsPage extends StatefulWidget {
-  const WebDavStatsPage({super.key});
+  const WebDavStatsPage({super.key, this.embedded = false});
+
+  /// 嵌在五 Tab 主壳里。
+  final bool embedded;
 
   @override
   State<WebDavStatsPage> createState() => _WebDavStatsPageState();
@@ -94,7 +97,9 @@ class _WebDavStatsPageState extends State<WebDavStatsPage> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.stats_title'.tr()),
+        automaticallyImplyLeading: !widget.embedded,
+        toolbarHeight: 64,
+        title: Text('webdav.stats_title'.tr(), style: AppUi.pageTitleStyle(context)),
       ),
       body: ValueListenableBuilder<int>(
         valueListenable: WebDavListenLog.revision,
@@ -202,19 +207,21 @@ class _WebDavStatsPageState extends State<WebDavStatsPage> {
     };
     return Container(
       padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(color: AppUi.fillColor(context), borderRadius: BorderRadius.circular(15)),
+      decoration: BoxDecoration(color: AppUi.fillColor(context), borderRadius: BorderRadius.circular(18)),
       child: Row(
         children: [
           for (final range in _Range.values)
             Expanded(
               child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
                 onTap: () => _select(range),
                 child: AnimatedContainer(
                   duration: const Duration(milliseconds: 180),
-                  padding: const EdgeInsets.symmetric(vertical: 9),
+                  constraints: const BoxConstraints(minHeight: 44),
+                  alignment: Alignment.center,
                   decoration: BoxDecoration(
-                    color: range == _range ? AppUi.cardColor(context) : Colors.transparent,
-                    borderRadius: BorderRadius.circular(11),
+                    color: range == _range ? AppUi.primaryContainer(context) : Colors.transparent,
+                    borderRadius: BorderRadius.circular(15),
                   ),
                   child: Text(
                     labels[range]!,
@@ -224,7 +231,7 @@ class _WebDavStatsPageState extends State<WebDavStatsPage> {
                     style: TextStyle(
                       fontSize: 13.5,
                       fontWeight: range == _range ? FontWeight.w700 : FontWeight.w500,
-                      color: range == _range ? AppUi.textPrimary(context) : AppUi.textTertiary(context),
+                      color: range == _range ? Theme.of(context).colorScheme.primary : AppUi.textTertiary(context),
                     ),
                   ),
                 ),

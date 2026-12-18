@@ -88,9 +88,7 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
                     final currentIndex = indexSnapshot.data ?? -1;
                     final sequence = player.sequence;
                     if (sequence.isEmpty) {
-                      return Center(
-                        child: Text('player.queue_empty'.tr(), style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
-                      );
+                      return AppStateView(icon: Icons.queue_music_rounded, message: 'player.queue_empty'.tr());
                     }
                     // 播放/暂停只改 playerState，不改当前下标：跳条要另外跟着它走，
                     // 不然暂停之后还一直在跳。
@@ -129,6 +127,8 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
             child: FloatingActionButton.small(
               heroTag: 'queue_locate',
               tooltip: 'player.queue_locate'.tr(),
+              backgroundColor: AppUi.primaryContainer(context),
+              foregroundColor: Theme.of(context).colorScheme.primary,
               onPressed: () {
                 if (!_scroll.hasClients) return;
                 final index = player.currentIndex ?? 0;
@@ -158,7 +158,7 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
     return InkWell(
       onTap: () => _onTap(index, isCurrent: isCurrent),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
         child: Row(
           children: [
             SizedBox(
@@ -185,7 +185,7 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 14,
+                      fontSize: 15,
                       fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
                       color: isCurrent
                           ? primary
@@ -199,7 +199,7 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
                       item!.album!,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+                      style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(context)),
                     ),
                 ],
               ),

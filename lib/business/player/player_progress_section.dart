@@ -34,9 +34,11 @@ class PlayerProgressSection extends StatelessWidget {
                       position: position,
                       buffered: bufferedSnapshot.data ?? Duration.zero,
                       onSeek: onSeek,
-                      activeColor: Colors.white,
-                      trackColor: Colors.white.withValues(alpha: 0.16),
-                      height: 40,
+                      // 参考播放页：粗圆角轨道、已播珊瑚、深棕轨道、白色圆钮。
+                      activeColor: Theme.of(context).colorScheme.primary,
+                      trackColor: AppUi.seekTrack(context),
+                      height: 42,
+                      trackHeight: 9,
                     ),
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -49,7 +51,7 @@ class PlayerProgressSection extends StatelessWidget {
                           const Spacer(),
                           Text(
                             '-${AppUi.formatDuration(duration - position)}',
-                            style: TextStyle(fontSize: 12.5, fontFeatures: const [FontFeature.tabularFigures()], color: Colors.white.withValues(alpha: 0.4)),
+                            style: TextStyle(fontSize: 12.5, fontFeatures: const [FontFeature.tabularFigures()], color: Colors.white.withValues(alpha: 0.55)),
                           ),
                         ],
                       ),

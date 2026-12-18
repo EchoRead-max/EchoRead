@@ -61,19 +61,12 @@ class WebDavDuplicatesPage extends StatelessWidget {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.duplicates_check'.tr()),
+        toolbarHeight: 64,
+        titleSpacing: AppUi.gutter,
+        title: Text('webdav.duplicates_check'.tr(), style: AppUi.pageTitleStyle(context)),
       ),
       body: groupList.isEmpty
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(32),
-                child: Text(
-                  'webdav.duplicates_none'.tr(),
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13.5, height: 1.5, color: AppUi.textSecondary(context)),
-                ),
-              ),
-            )
+          ? AppStateView(icon: Icons.copy_all_rounded, message: 'webdav.duplicates_none'.tr())
           : ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
               children: [
@@ -85,21 +78,52 @@ class WebDavDuplicatesPage extends StatelessWidget {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            entry.value.first.$2,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
-                          ),
-                          const SizedBox(height: 4),
-                          for (final (path, _) in entry.value)
+                          AppSectionTitle(entry.value.first.$2, trailing: '${entry.value.length}'),
+                          for (final (path, title) in entry.value)
                             Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
-                              child: Text(
-                                path,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+                              padding: const EdgeInsets.symmetric(vertical: 5),
+                              child: Row(
+                                children: [
+                                  ClipRRect(
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: SizedBox(
+                                      width: 40,
+                                      height: 54,
+                                      child: BookCover(
+                                        bookPath: path,
+                                        label: title,
+                                        radius: 8,
+                                        iconSize: 16,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w600,
+                                            color: AppUi.textPrimary(context),
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          path,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                         ],

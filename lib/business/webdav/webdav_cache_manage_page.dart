@@ -14,7 +14,10 @@ import 'package:flutter_slidable/flutter_slidable.dart';
 /// WebDAV 缓存管理：下载中（含等 Wi-Fi / 等网络的）、已缓存的书、占用统计、
 /// 单本删除、取消全部、全部清空。
 class WebDavCacheManagePage extends StatefulWidget {
-  const WebDavCacheManagePage({super.key});
+  const WebDavCacheManagePage({super.key, this.embedded = false});
+
+  /// 嵌在五 Tab 主壳里。
+  final bool embedded;
 
   @override
   State<WebDavCacheManagePage> createState() => _WebDavCacheManagePageState();
@@ -159,7 +162,9 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.cache_manage'.tr()),
+        automaticallyImplyLeading: !widget.embedded,
+        toolbarHeight: 64,
+        title: Text('webdav.cache_manage'.tr(), style: AppUi.pageTitleStyle(context)),
         actions: [
           if (_books.isNotEmpty || downloads.isNotEmpty)
             IconButton(
@@ -237,7 +242,7 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
         children: [
           Row(
             children: [
-              AppIconBox(icon: Icons.sd_storage_rounded, color: primary, size: 46),
+              AppIconBox(icon: Icons.sd_storage_rounded, color: primary),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
@@ -398,7 +403,7 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
                   item.bookName,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
                 ),
                 const SizedBox(height: 8),
                 ClipRRect(
@@ -406,15 +411,15 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
                   child: LinearProgressIndicator(
                     // 等着的任务进度条停住不动，一眼能看出是「在等」而不是「在传」。
                     value: item.total == 0 ? null : (item.done / item.total).clamp(0.0, 1.0),
-                    minHeight: 5,
+                    minHeight: 6,
                     color: accent,
-                    backgroundColor: accent.withValues(alpha: 0.15),
+                    backgroundColor: AppUi.seekTrack(context),
                   ),
                 ),
                 const SizedBox(height: 6),
                 Text(
                   '${'webdav.cached_count'.tr()} ${item.done}/${item.total}',
-                  style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+                  style: TextStyle(fontSize: 13, color: AppUi.textSecondary(context)),
                 ),
                 if (waitText.isNotEmpty) ...[
                   const SizedBox(height: 2),
@@ -472,7 +477,7 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
         padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
         child: Row(
           children: [
-            AppIconBox(icon: Icons.menu_book_rounded, color: Theme.of(context).colorScheme.primary, size: 42),
+            AppIconBox(icon: Icons.menu_book_rounded, color: Theme.of(context).colorScheme.primary),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -483,14 +488,14 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
                     book.bookName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
                   ),
                   const SizedBox(height: 3),
                   Text(
                     book.partialBytes > 0
                         ? '$subtitle · ${'webdav.partial_cached'.tr(namedArgs: {'size': AppUi.formatBytes(book.partialBytes)})}'
                         : subtitle,
-                    style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+                    style: TextStyle(fontSize: 13, color: AppUi.textSecondary(context)),
                   ),
                 ],
               ),

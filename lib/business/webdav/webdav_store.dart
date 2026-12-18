@@ -37,6 +37,9 @@ class WebDavStore {
   /// 上一次 [saveConfig] 的配置 JSON 是否写盘失败。失败时不能通知界面「已保存」。
   static bool lastConfigWriteFailed = false;
 
+  /// 上一次 [clearConfig] 是否没能把配置从本机存储里删掉。
+  static bool lastConfigDeleteFailed = false;
+
   // ------------------------------------------------------------ 书库身份
 
   /// 当前配置的书库隔离键（服务器/端口/根路径/账号，见 [WebDavApi.scopeKeyOf]）。
@@ -318,11 +321,13 @@ class WebDavStore {
   /// 钥匙串/Keystore 删除失败时不能显示「已断开」——密码可能还留在系统里。
   static Future<bool> clearConfig() async {
     _sessionPassword = '';
+    lastConfigDeleteFailed = false;
     final passwordCleared = await SecureStore.delete(SecureStore.webdavPassword);
     // 先删配置再通知：和 saveConfig 同理，不能让界面在删除完成前读到旧配置。
     final configRemoved = await SPUtils.prefs?.remove(_keyConfig) ?? false;
     if (!configRemoved) {
       // 配置还在盘上：不能通知界面「已断开」，否则下次启动又连回旧服务器。
+      lastConfigDeleteFailed = true;
       LogUtils.loge('WEBDAV', 'clear config from preferences failed');
       return false;
     }

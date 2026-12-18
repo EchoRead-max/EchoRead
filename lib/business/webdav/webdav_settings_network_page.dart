@@ -25,7 +25,9 @@ class _WebDavSettingsNetworkPageState extends State<WebDavSettingsNetworkPage> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.network_page_title'.tr()),
+        toolbarHeight: 64,
+        titleSpacing: AppUi.gutter,
+        title: Text('webdav.network_page_title'.tr(), style: AppUi.pageTitleStyle(context)),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(AppUi.gutter, 4, AppUi.gutter, 32),
@@ -47,7 +49,7 @@ class _WebDavSettingsNetworkPageState extends State<WebDavSettingsNetworkPage> {
                       padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
                       child: Row(
                         children: [
-                          AppIconBox(icon: networkTypeIcon(type), color: accent, size: 36),
+                          AppIconBox(icon: networkTypeIcon(type), color: accent),
                           const SizedBox(width: 12),
                           Expanded(
                             child: Column(
@@ -55,10 +57,10 @@ class _WebDavSettingsNetworkPageState extends State<WebDavSettingsNetworkPage> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text('webdav.net_status'.tr(),
-                                    style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500, color: AppUi.textPrimary(context))),
+                                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context))),
                                 const SizedBox(height: 2),
                                 Text(networkTypeLabel(type),
-                                    style: TextStyle(fontSize: 12, height: 1.4, color: AppUi.textSecondary(context))),
+                                    style: TextStyle(fontSize: 13, height: 1.35, color: AppUi.textSecondary(context))),
                               ],
                             ),
                           ),
@@ -105,5 +107,5 @@ class _WebDavSettingsNetworkPageState extends State<WebDavSettingsNetworkPage> {
   }
 
   Widget _divider(BuildContext context) =>
-      Padding(padding: const EdgeInsets.only(left: 64), child: Divider(height: 1, color: AppUi.divider(context)));
+      Padding(padding: const EdgeInsets.only(left: 72), child: Divider(height: 1, color: AppUi.divider(context)));
 }

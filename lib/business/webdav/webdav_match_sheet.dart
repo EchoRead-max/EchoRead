@@ -211,10 +211,10 @@ class _WebDavMatchSheetState extends State<WebDavMatchSheet> {
             if (widget.hasSaved)
               ListTile(
                 contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                leading: const Icon(Icons.delete_outline_rounded, color: Color(0xFFE5484D)),
+                leading: Icon(Icons.delete_outline_rounded, color: AppUi.danger(context)),
                 title: Text(
                   'webdav.match_clear'.tr(),
-                  style: const TextStyle(fontSize: 14.5, color: Color(0xFFE5484D)),
+                  style: TextStyle(fontSize: 14.5, color: AppUi.danger(context)),
                 ),
                 onTap: () {
                   widget.onCleared();

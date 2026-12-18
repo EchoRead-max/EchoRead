@@ -50,49 +50,66 @@ class PlayerControlsSection extends StatelessWidget {
     final loading = playState == PlayButtonState.loading || playState == PlayButtonState.buffing;
     return Column(
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            _SkipButton(icon: Icons.replay_rounded, tooltip: 'player.rewind'.tr(), onTap: onRewind15Tap),
-            const SizedBox(width: 6),
-            IconButton(
-              onPressed: onPreviousTap,
-              iconSize: 42,
-              color: Colors.white,
-              icon: const Icon(Icons.skip_previous_rounded),
-            ),
-            const SizedBox(width: 18),
-            _PlayButton(playing: playState == PlayButtonState.playing, loading: loading, accent: accent, onTap: onPlayPauseTap),
-            const SizedBox(width: 18),
-            IconButton(
-              onPressed: onNextTap,
-              iconSize: 42,
-              color: Colors.white,
-              icon: const Icon(Icons.skip_next_rounded),
-            ),
-            const SizedBox(width: 6),
-            _SkipButton(icon: Icons.refresh_rounded, tooltip: 'player.forward'.tr(), onTap: onForward15Tap),
-          ],
+        // 极窄屏/大字号下整体等比缩小，保证核心控件始终在一行内可操作。
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              _SkipButton(icon: Icons.replay_rounded, tooltip: 'player.rewind'.tr(), onTap: onRewind15Tap),
+              const SizedBox(width: 4),
+              IconButton(
+                onPressed: onPreviousTap,
+                iconSize: 38,
+                color: Colors.white,
+                icon: const Icon(Icons.skip_previous_rounded),
+              ),
+              const SizedBox(width: 12),
+              _PlayButton(playing: playState == PlayButtonState.playing, loading: loading, accent: accent, onTap: onPlayPauseTap),
+              const SizedBox(width: 12),
+              IconButton(
+                onPressed: onNextTap,
+                iconSize: 38,
+                color: Colors.white,
+                icon: const Icon(Icons.skip_next_rounded),
+              ),
+              const SizedBox(width: 4),
+              _SkipButton(icon: Icons.refresh_rounded, tooltip: 'player.forward'.tr(), onTap: onForward15Tap),
+            ],
+          ),
         ),
-        const SizedBox(height: 34),
+        const SizedBox(height: 26),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceEvenly,
           children: [
-            PlayerSecondaryButton(
-              text: AppUi.formatSpeed(speed),
-              tooltip: 'player.speed'.tr(),
-              selected: speed != 1.0,
-              onTap: onSpeedTap,
+            Expanded(
+              child: PlayerSecondaryButton(
+                icon: Icons.speed_rounded,
+                text: AppUi.formatSpeed(speed),
+                tooltip: 'player.speed'.tr(),
+                selected: speed != 1.0,
+                onTap: onSpeedTap,
+              ),
             ),
-            ?sleepButton,
-            ?skipButton,
-            PlayerSecondaryButton(
-              icon: loopMode == LoopMode.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
-              tooltip: 'player.loop_mode'.tr(),
-              selected: loopMode != LoopMode.off,
-              onTap: onLoopTap,
+            if (sleepButton != null) Expanded(child: sleepButton!),
+            if (skipButton != null) Expanded(child: skipButton!),
+            Expanded(
+              child: PlayerSecondaryButton(
+                icon: loopMode == LoopMode.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
+                text: 'player.loop_short'.tr(),
+                tooltip: 'player.loop_mode'.tr(),
+                selected: loopMode != LoopMode.off,
+                onTap: onLoopTap,
+              ),
             ),
-            PlayerSecondaryButton(icon: Icons.queue_music_rounded, tooltip: 'player.playlist'.tr(), onTap: onQueueTap),
+            Expanded(
+              child: PlayerSecondaryButton(
+                icon: Icons.queue_music_rounded,
+                text: 'player.queue_short'.tr(),
+                tooltip: 'player.playlist'.tr(),
+                onTap: onQueueTap,
+              ),
+            ),
           ],
         ),
         const SizedBox(height: 8),
@@ -139,35 +156,32 @@ class _PlayButton extends StatelessWidget {
   final Color accent;
   final VoidCallback onTap;
 
-  static const Color _ink = Color(0xFF15171D);
-
   @override
   Widget build(BuildContext context) {
     final Widget icon;
     if (loading) {
-      icon = const SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 2.6, color: _ink));
+      icon = const SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 2.6, color: Colors.white));
     } else if (playing) {
-      icon = const Icon(Icons.pause_rounded, key: ValueKey('pause'), size: 42, color: _ink);
+      icon = const Icon(Icons.pause_rounded, key: ValueKey('pause'), size: 42, color: Colors.white);
     } else {
       // 播放三角 visually 偏左，往右挪一点看起来才居中。
       icon = const Padding(
         padding: EdgeInsets.only(left: 5),
-        child: Icon(Icons.play_arrow_rounded, key: ValueKey('play'), size: 46, color: _ink),
+        child: Icon(Icons.play_arrow_rounded, key: ValueKey('play'), size: 46, color: Colors.white),
       );
     }
     return GestureDetector(
+      behavior: HitTestBehavior.opaque,
       onTap: onTap,
       child: Container(
-        width: 82,
-        height: 82,
+        key: const ValueKey<String>('player_play_button'),
+        width: 94,
+        height: 94,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [Colors.white, Color.lerp(Colors.white, accent, 0.4)!],
-          ),
-          boxShadow: [BoxShadow(color: accent.withValues(alpha: 0.45), blurRadius: 30, offset: const Offset(0, 12))],
+          // 参考播放页：实心珊瑚大圆钮 + 白色图标。
+          color: accent,
+          boxShadow: [BoxShadow(color: accent.withValues(alpha: 0.35), blurRadius: 30, offset: const Offset(0, 12))],
         ),
         child: Center(
           child: AnimatedSwitcher(
@@ -181,7 +195,7 @@ class _PlayButton extends StatelessWidget {
   }
 }
 
-/// 次要操作按钮：深色页上的半透明圆钮。给 [text] 就是文字药丸（倍速、定时剩余时间）。
+/// 次要操作按钮：图标 + 文字，选中时珊瑚色。
 class PlayerSecondaryButton extends StatelessWidget {
   const PlayerSecondaryButton({
     super.key,
@@ -201,27 +215,35 @@ class PlayerSecondaryButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final accent = Theme.of(context).colorScheme.primary;
-    final isPill = text.isNotEmpty;
-    final foreground = selected ? accent : Colors.white.withValues(alpha: 0.85);
+    final foreground = selected ? accent : Colors.white.withValues(alpha: 0.8);
+    final resolvedIcon = icon;
     return Tooltip(
       message: tooltip,
       child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
-          height: 42,
-          padding: EdgeInsets.symmetric(horizontal: isPill ? 14 : 0),
-          constraints: const BoxConstraints(minWidth: 42),
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
           decoration: BoxDecoration(
-            shape: isPill ? BoxShape.rectangle : BoxShape.circle,
-            borderRadius: isPill ? BorderRadius.circular(21) : null,
-            color: Colors.white.withValues(alpha: selected ? 0.14 : 0.07),
-            border: Border.all(color: selected ? accent.withValues(alpha: 0.7) : Colors.white.withValues(alpha: 0.1)),
+            borderRadius: BorderRadius.circular(12),
+            color: selected ? accent.withValues(alpha: 0.14) : Colors.transparent,
           ),
-          child: Center(
-            child: isPill
-                ? Text(text, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: foreground))
-                : Icon(icon, size: 22, color: foreground),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (resolvedIcon != null) Icon(resolvedIcon, size: 21, color: foreground),
+              if (resolvedIcon != null && text.isNotEmpty) const SizedBox(height: 3),
+              if (text.isNotEmpty)
+                Text(
+                  text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, color: foreground),
+                ),
+            ],
           ),
         ),
       ),

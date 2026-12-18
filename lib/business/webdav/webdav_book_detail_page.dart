@@ -625,22 +625,24 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
 
   Widget _buildOfflineBanner(BuildContext context) {
     final color = AppUi.warning(context);
-    return Material(
-      color: AppUi.tint(context, color, 0.16),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-        child: Row(
-          children: [
-            Icon(Icons.cloud_off_outlined, size: 15, color: color),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'webdav.offline_mode'.tr(),
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: color),
-              ),
+    return Container(
+      margin: const EdgeInsets.fromLTRB(AppUi.gutter, 8, AppUi.gutter, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+      decoration: BoxDecoration(
+        color: AppUi.tint(context, color, 0.14),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.cloud_off_outlined, size: 15, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'webdav.offline_mode'.tr(),
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: color),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -671,20 +673,21 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                   children: [
                     Container(
                       decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(14),
+                        borderRadius: BorderRadius.circular(16),
                         boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
                       ),
                       child: ClipRRect(
-                        borderRadius: BorderRadius.circular(14),
+                        borderRadius: BorderRadius.circular(16),
                         child: SizedBox(
-                          width: 112,
-                          height: 150,
+                          // 3:4 封面头图（约 120×160）。
+                          width: 120,
+                          height: 160,
                           child: BookCover(
                             bookPath: widget.bookPath,
                             config: widget.config,
                             metaCoverUrl: meta?.coverUrl ?? '',
                             label: _displayTitle,
-                            radius: 14,
+                            radius: 16,
                             iconSize: 40,
                           ),
                         ),
@@ -699,7 +702,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                             _displayTitle,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 18, height: 1.3, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+                            style: TextStyle(fontSize: 20, height: 1.3, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
                           ),
                           if (byline.isNotEmpty) ...[
                             const SizedBox(height: 5),
@@ -707,7 +710,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                               byline,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(context)),
+                              style: TextStyle(fontSize: 13, color: AppUi.textSecondary(context)),
                             ),
                           ],
                           const SizedBox(height: 10),
@@ -741,6 +744,25 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                             valueListenable: _progress,
                             builder: (context, progress, _) => _buildProgressBlock(context, progress),
                           ),
+                          // 珊瑚色主操作：继续收听 / 开始播放（与底部续播栏同一动作）。
+                          if (_audioFiles.isNotEmpty) ...[
+                            const SizedBox(height: 14),
+                            ValueListenableBuilder<WebDavProgress?>(
+                              valueListenable: _progress,
+                              builder: (context, progress, _) => ValueListenableBuilder<PlayButtonState>(
+                                valueListenable: _playState,
+                                builder: (context, state, _) {
+                                  final (label, icon) = _mainAction(state, progress);
+                                  return AppGradientButton(
+                                    key: const ValueKey<String>('detail_header_action'),
+                                    label: label,
+                                    icon: icon,
+                                    onTap: state == PlayButtonState.loading ? null : _onMainAction,
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -816,12 +838,12 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           ClipRRect(
-            borderRadius: BorderRadius.circular(2),
+            borderRadius: BorderRadius.circular(3),
             child: LinearProgressIndicator(
               value: finished ? 1 : progress.fraction,
-              minHeight: 5,
+              minHeight: 6,
               color: primary,
-              backgroundColor: AppUi.fillColor(context),
+              backgroundColor: AppUi.seekTrack(context),
             ),
           ),
           const SizedBox(height: 6),
@@ -938,7 +960,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
               title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppUi.textSecondary(context)),
+              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: AppUi.textSecondary(context)),
             ),
           ),
         ],
@@ -977,14 +999,14 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                       child: Row(
                         children: [
-                          const AppIconBox(icon: Icons.folder_rounded, color: Color(0xFFE0A030), size: 38),
+                          AppIconBox(icon: Icons.folder_rounded, color: AppUi.folderAccent(context)),
                           const SizedBox(width: 12),
                           Expanded(
                             child: Text(
                               sub.name,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 14.5, color: AppUi.textPrimary(context)),
+                              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: AppUi.textPrimary(context)),
                             ),
                           ),
                           Icon(Icons.chevron_right_rounded, color: AppUi.textTertiary(context)),
@@ -1092,21 +1114,21 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                 // 长按看这一集的音频信息（采样率/码率/声道/编码，需已缓存）。
                 onLongPress: () => unawaited(_showAudioInfo(file)),
                 child: Container(
-                  padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
+                  padding: const EdgeInsets.fromLTRB(10, 11, 10, 11),
                   decoration: BoxDecoration(
-                    color: isCurrent ? AppUi.tint(context, primary, 0.09) : Colors.transparent,
-                    borderRadius: BorderRadius.circular(14),
+                    color: isCurrent ? AppUi.primaryContainer(context) : Colors.transparent,
+                    borderRadius: BorderRadius.circular(12),
                   ),
                   child: Row(
                     children: [
                       SizedBox(
-                        width: 30,
+                        width: 34,
                         child: Center(
                           child: isCurrent
                               ? PlayingIndicator(playing: playing, color: primary)
                               : Text(
                                   '${index + 1}',
-                                  style: TextStyle(fontSize: 12.5, color: AppUi.textTertiary(context)),
+                                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: AppUi.textTertiary(context)),
                                 ),
                         ),
                       ),
@@ -1121,17 +1143,17 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
+                                fontSize: 15,
+                                fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w500,
                                 color: isCurrent ? primary : AppUi.textPrimary(context),
                               ),
                             ),
                             if (isCurrent && timeText.isNotEmpty)
-                              Text(timeText, style: TextStyle(fontSize: 11.5, color: primary))
+                              Text(timeText, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: primary))
                             else if (size != null)
                               Text(
                                 AppUi.formatBytes(size),
-                                style: TextStyle(fontSize: 11.5, color: AppUi.textTertiary(context)),
+                                style: TextStyle(fontSize: 12, color: AppUi.textTertiary(context)),
                               ),
                           ],
                         ),
@@ -1152,13 +1174,11 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     return Container(
       decoration: BoxDecoration(
         color: AppUi.cardColor(context),
-        boxShadow: AppUi.isDark(context)
-            ? null
-            : [BoxShadow(color: Colors.black.withValues(alpha: 0.05), blurRadius: 18, offset: const Offset(0, -4))],
+        border: Border(top: BorderSide(color: AppUi.divider(context))),
       ),
       child: SafeArea(
         top: false,
-        minimum: const EdgeInsets.fromLTRB(AppUi.gutter, 12, AppUi.gutter, 12),
+        minimum: const EdgeInsets.fromLTRB(AppUi.gutter, 10, AppUi.gutter, 10),
         child: Row(
           children: [
             Expanded(
@@ -1169,6 +1189,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                   builder: (context, state, _) {
                     final (label, icon) = _mainAction(state, progress);
                     return AppGradientButton(
+                      key: const ValueKey<String>('detail_bottom_action'),
                       label: label,
                       icon: icon,
                       onTap: state == PlayButtonState.loading ? null : _onMainAction,

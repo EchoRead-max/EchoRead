@@ -48,7 +48,9 @@ class _WebDavSettingsSleepPageState extends State<WebDavSettingsSleepPage> {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.sleep_page_title'.tr()),
+        toolbarHeight: 64,
+        titleSpacing: AppUi.gutter,
+        title: Text('webdav.sleep_page_title'.tr(), style: AppUi.pageTitleStyle(context)),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(AppUi.gutter, 4, AppUi.gutter, 32),
@@ -83,7 +85,7 @@ class _WebDavSettingsSleepPageState extends State<WebDavSettingsSleepPage> {
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
                     child: Row(
                       children: [
-                        Text('webdav.auto_sleep_minutes'.tr(), style: TextStyle(fontSize: 14.5, color: AppUi.textPrimary(context))),
+                        Text('webdav.auto_sleep_minutes'.tr(), style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context))),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Wrap(
@@ -92,8 +94,24 @@ class _WebDavSettingsSleepPageState extends State<WebDavSettingsSleepPage> {
                             children: [
                               for (final minutes in _autoSleepChoices)
                                 ChoiceChip(
-                                  label: Text('$minutes', style: const TextStyle(fontSize: 12.5)),
+                                  label: Text(
+                                    '$minutes',
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      color: WebDavPrefs.autoSleepMinutes == minutes
+                                          ? Theme.of(context).colorScheme.primary
+                                          : AppUi.textSecondary(context),
+                                    ),
+                                  ),
                                   selected: WebDavPrefs.autoSleepMinutes == minutes,
+                                  selectedColor: AppUi.primaryContainer(context),
+                                  backgroundColor: AppUi.fillColor(context),
+                                  showCheckmark: false,
+                                  side: BorderSide(
+                                    color: WebDavPrefs.autoSleepMinutes == minutes
+                                        ? Theme.of(context).colorScheme.primary.withValues(alpha: 0.5)
+                                        : Colors.transparent,
+                                  ),
                                   onSelected: (_) => setState(
                                     () => WebDavPrefs.setAutoSleepTimerConfig(
                                       start: WebDavPrefs.autoSleepStart,
@@ -118,5 +136,5 @@ class _WebDavSettingsSleepPageState extends State<WebDavSettingsSleepPage> {
   }
 
   Widget _divider(BuildContext context) =>
-      Padding(padding: const EdgeInsets.only(left: 64), child: Divider(height: 1, color: AppUi.divider(context)));
+      Padding(padding: const EdgeInsets.only(left: 72), child: Divider(height: 1, color: AppUi.divider(context)));
 }

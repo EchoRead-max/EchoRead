@@ -19,9 +19,10 @@ import 'package:get/get.dart' hide Trans;
 /// 播放历史：按天分组列出听过的每一集，最新的在前。点一行进书的详情页，
 /// 右边的播放键接着听那一集；左滑删一条。
 class WebDavHistoryPage extends StatelessWidget {
-  const WebDavHistoryPage({super.key, required this.config});
+  const WebDavHistoryPage({super.key, required this.config, this.embedded = false});
 
   final WebDavConfig config;
+  final bool embedded;
 
   Future<void> _confirmClear(BuildContext context) async {
     final ok = await showDialog<bool>(
@@ -46,16 +47,17 @@ class WebDavHistoryPage extends StatelessWidget {
   /// 接着听这一集：这一集有存过的进度就从进度处开始。
   static Future<void> playEntry(BuildContext context, WebDavConfig config, PlayHistoryEntry entry) async {
     var files = <WebDavEntry>[];
-    // 子文件夹太多没全展开的书：清单被截断，得按部分列表传下去，
-    // 不然自动缓存/听完判定会把缺角的清单当整本。
-    var truncated = false;
+    // 子文件夹太多没全展开/名字有冲突/列目录失败：都按不完整清单处理，
+    // 不然自动缓存和「整本听完」会把缺角的列表当整本。
+    var partial = false;
     try {
       final playlist = await WebDavPlayback.listBookPlaylist(config, entry.bookPath);
       files = playlist.files;
-      truncated = playlist.truncated;
+      partial = !playlist.complete;
     } catch (_) {
       // 列不出目录（多半是没网）：退到已经缓存下来的那几集。
       files = await WebDavCacheManager.loadCachedEntries(entry.bookPath, scopeKey: WebDavApi(config).scopeKey);
+      partial = true;
     }
     if (!context.mounted) return;
     if (files.isEmpty) {
@@ -76,7 +78,7 @@ class WebDavHistoryPage extends StatelessWidget {
       audioFiles: files,
       startIndex: index,
       seekSeconds: resume ? progress.positionInFile : 0,
-      partialList: truncated,
+      partialList: partial,
     );
     if (!context.mounted) return;
     if (result == WebDavPlayResult.failed) {
@@ -95,7 +97,9 @@ class WebDavHistoryPage extends StatelessWidget {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.history_title'.tr()),
+        automaticallyImplyLeading: !embedded,
+        toolbarHeight: 64,
+        title: Text('webdav.history_title'.tr(), style: AppUi.pageTitleStyle(context)),
         actions: [
           ValueListenableBuilder<int>(
             valueListenable: WebDavListenLog.revision,
@@ -140,10 +144,10 @@ class WebDavHistoryPage extends StatelessWidget {
         final item = items[index];
         if (item is _DayHeader) {
           return Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 6),
+            padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
             child: Text(
               item.label,
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppUi.textSecondary(context)),
+              style: AppUi.sectionTitleStyle(context),
             ),
           );
         }
@@ -198,16 +202,17 @@ class _HistoryRow extends StatelessWidget {
             child: Row(
               children: [
                 ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(AppUi.rowCoverRadius),
                   child: SizedBox(
-                    width: 44,
-                    height: 58,
+                    // 3:4 小封面。
+                    width: 50,
+                    height: 66,
                     child: BookCover(
                       bookPath: entry.bookPath,
                       config: config,
                       metaCoverUrl: meta.coverUrl,
                       label: meta.title,
-                      radius: 8,
+                      radius: AppUi.rowCoverRadius,
                       iconSize: 18,
                     ),
                   ),
@@ -222,14 +227,18 @@ class _HistoryRow extends StatelessWidget {
                         meta.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
                       ),
                       const SizedBox(height: 3),
                       Text(
                         entry.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(context)),
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: Theme.of(context).colorScheme.primary,
+                        ),
                       ),
                       const SizedBox(height: 3),
                       Text(
@@ -239,10 +248,23 @@ class _HistoryRow extends StatelessWidget {
                     ],
                   ),
                 ),
-                IconButton(
-                  tooltip: 'webdav.history_resume'.tr(),
-                  onPressed: () => unawaited(WebDavHistoryPage.playEntry(context, config, entry)),
-                  icon: Icon(Icons.play_circle_outline_rounded, size: 28, color: Theme.of(context).colorScheme.primary),
+                // 圆形播放键：视觉与命中区均为 44pt。
+                SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: Material(
+                    color: Theme.of(context).colorScheme.primary,
+                    shape: const CircleBorder(),
+                    child: InkWell(
+                      customBorder: const CircleBorder(),
+                      onTap: () => unawaited(WebDavHistoryPage.playEntry(context, config, entry)),
+                      child: const SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Icon(Icons.play_arrow_rounded, size: 24, color: Colors.white),
+                      ),
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 6),
               ],

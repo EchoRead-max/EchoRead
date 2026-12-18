@@ -525,7 +525,7 @@ class WebDavPlayback {
     // 先把播放态清零，装好新队列后再 play() 才真正开始播。
     if (player.processingState == ProcessingState.completed) {
       try {
-        await player.pause();
+        await PlayerUtils.pause();
       } catch (e) {
         LogUtils.loge('WEBDAV', 'reset completed state failed: $e');
       }
@@ -681,9 +681,7 @@ class WebDavPlayback {
         // 才完成，await 它会把整个 _load 挂在「播放中」——_loading 长期为 true、
         // 最近在听/自动缓存/清理全部被推迟。源此刻已装好，播放启动失败不回滚
         // 加载（用户手点播放键即可重试），错误经这里记日志并走既有 errorStream 链路。
-        unawaited(player.play().catchError((Object e) {
-          LogUtils.loge('WEBDAV', 'play after load failed: $e');
-        }));
+        unawaited(PlayerUtils.play());
       }
 
       // 载入成功才记「最近在听」：加载失败的书不该下次启动又被恢复出来。
@@ -731,11 +729,11 @@ class WebDavPlayback {
   /// 自动接着播。若此前被手动暂停（playing=false），seek 后再补一次 play。
   static Future<void> replayFromStart() async {
     try {
-      await player.seek(Duration.zero, index: 0);
+      await PlayerUtils.seek(Duration.zero, index: 0);
     } catch (e) {
       LogUtils.loge('WEBDAV', 'replay seek failed: $e');
     }
-    if (!player.playing) await player.play();
+    if (!player.playing) await PlayerUtils.play();
   }
 
   /// 跳到某一集的某个位置。出错后的队列 seek 不起作用，这种情况改成重新载入。
@@ -769,7 +767,7 @@ class WebDavPlayback {
         await seekTo(index, position: position);
         var played = false;
         try {
-          await player.play();
+          await PlayerUtils.play();
           played = true;
         } catch (e) {
           LogUtils.loge('WEBDAV', 'restart from sleep stop failed: $e');
@@ -827,7 +825,7 @@ class WebDavPlayback {
         WebDavStore.clearSleepStop();
       }
       try {
-        await player.seek(Duration.zero, index: 0);
+        await PlayerUtils.seek(Duration.zero, index: 0);
       } catch (e) {
         LogUtils.loge('WEBDAV', 'reset progress seek failed: $e');
       }
@@ -953,7 +951,7 @@ class WebDavPlayback {
 
   static Future<void> _pauseQuietly() async {
     try {
-      await player.pause();
+      await PlayerUtils.pause();
     } catch (e) {
       LogUtils.loge('WEBDAV', 'pause failed: $e');
     }

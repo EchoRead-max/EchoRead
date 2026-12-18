@@ -18,7 +18,9 @@ class WebDavSettingsAppearancePage extends StatelessWidget {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.appearance_page_title'.tr()),
+        toolbarHeight: 64,
+        titleSpacing: AppUi.gutter,
+        title: Text('webdav.appearance_page_title'.tr(), style: AppUi.pageTitleStyle(context)),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(AppUi.gutter, 4, AppUi.gutter, 32),
@@ -60,5 +62,5 @@ class WebDavSettingsAppearancePage extends StatelessWidget {
   }
 
   Widget _divider(BuildContext context) =>
-      Padding(padding: const EdgeInsets.only(left: 64), child: Divider(height: 1, color: AppUi.divider(context)));
+      Padding(padding: const EdgeInsets.only(left: 72), child: Divider(height: 1, color: AppUi.divider(context)));
 }

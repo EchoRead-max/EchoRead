@@ -143,7 +143,7 @@ class WebDavSleepTimer {
     try {
       LogUtils.log('WEBDAV', 'sleep timer fired ($reason)');
       try {
-        await _player?.pause();
+        await PlayerUtils.pause();
       } catch (e) {
         LogUtils.log('WEBDAV', 'sleep pause failed: $e');
       }

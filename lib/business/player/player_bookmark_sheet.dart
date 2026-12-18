@@ -103,7 +103,11 @@ class _PlayerBookmarkSheetState extends State<PlayerBookmarkSheet> {
             child: SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
-                style: FilledButton.styleFrom(backgroundColor: primary),
+                style: FilledButton.styleFrom(
+                  backgroundColor: primary,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(AppUi.buttonRadius)),
+                  minimumSize: const Size.fromHeight(46),
+                ),
                 onPressed: _addHere,
                 icon: const Icon(Icons.bookmark_add_rounded, size: 18),
                 label: Text('webdav.bookmark_add'.tr()),
@@ -112,16 +116,7 @@ class _PlayerBookmarkSheetState extends State<PlayerBookmarkSheet> {
           ),
           Expanded(
             child: _bookmarks.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Text(
-                        'webdav.bookmark_empty'.tr(),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 13.5, height: 1.5, color: AppUi.textSecondary(context)),
-                      ),
-                    ),
-                  )
+                ? AppStateView(icon: Icons.bookmark_border_rounded, message: 'webdav.bookmark_empty'.tr())
                 : ListView.builder(
                     padding: const EdgeInsets.only(bottom: 24),
                     itemCount: _bookmarks.length,
@@ -143,12 +138,12 @@ class _PlayerBookmarkSheetState extends State<PlayerBookmarkSheet> {
                         },
                         child: ListTile(
                           contentPadding: const EdgeInsets.symmetric(horizontal: 20),
-                          leading: Icon(Icons.bookmark_rounded, color: primary),
+                          leading: AppIconBox(icon: Icons.bookmark_rounded, color: primary, size: 38),
                           title: Text(
                             bookmark.label,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
                           ),
                           subtitle: Text(
                             [

@@ -90,7 +90,7 @@ class _PlayerSkipSheetState extends State<PlayerSkipSheet> {
           children: [
             Row(
               children: [
-                Icon(Icons.content_cut_rounded, color: primary),
+                AppIconBox(icon: Icons.content_cut_rounded, color: primary, size: 42),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -99,7 +99,7 @@ class _PlayerSkipSheetState extends State<PlayerSkipSheet> {
                     children: [
                       Text(
                         'player.skip_title'.tr(),
-                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+                        style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
                       ),
                       if (_bookName.isNotEmpty)
                         Text(
@@ -156,7 +156,6 @@ class _PlayerSkipSheetState extends State<PlayerSkipSheet> {
               ),
               Switch(
                 value: enabled,
-                activeThumbColor: primary,
                 onChanged: (value) {
                   setState(() {
                     if (intro) {
@@ -178,8 +177,18 @@ class _PlayerSkipSheetState extends State<PlayerSkipSheet> {
                   Padding(
                     padding: const EdgeInsets.only(right: 6),
                     child: ChoiceChip(
-                      label: Text('$preset', style: const TextStyle(fontSize: 12)),
+                      label: Text(
+                        '$preset',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: seconds == preset ? primary : AppUi.textSecondary(context),
+                        ),
+                      ),
                       selected: seconds == preset,
+                      selectedColor: AppUi.primaryContainer(context),
+                      backgroundColor: AppUi.cardColor(context),
+                      showCheckmark: false,
+                      side: BorderSide(color: seconds == preset ? primary.withValues(alpha: 0.5) : Colors.transparent),
                       visualDensity: VisualDensity.compact,
                       materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       onSelected: (_) => _setSeconds(intro: intro, seconds: preset),

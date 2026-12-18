@@ -14,7 +14,10 @@ import 'package:get/get.dart' hide Trans;
 /// 睡前定时/外观与语言/存储），底部版本与构建号。
 /// 任意设置项 ≤2 次点击可达；prefs 键零迁移。
 class WebDavSettingsPage extends StatelessWidget {
-  const WebDavSettingsPage({super.key});
+  const WebDavSettingsPage({super.key, this.embedded = false});
+
+  /// 嵌在五 Tab 主壳里。
+  final bool embedded;
 
   /// CI 用流水号注入 APP_BUILD；本地跑没有这个常量，展示「本地」。
   static const String _buildNumber = String.fromEnvironment('APP_BUILD', defaultValue: '');
@@ -29,21 +32,29 @@ class WebDavSettingsPage extends StatelessWidget {
         surfaceTintColor: Colors.transparent,
         elevation: 0,
         scrolledUnderElevation: 0,
-        title: Text('webdav.settings_title'.tr()),
+        automaticallyImplyLeading: !embedded,
+        toolbarHeight: 64,
+        titleSpacing: AppUi.gutter,
+        title: Text('webdav.settings_title'.tr(), style: AppUi.pageTitleStyle(context)),
       ),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(AppUi.gutter, 4, AppUi.gutter, 32),
         children: [
+          // 服务器连接单独一组。
+          AppCard(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: AppNavRow(
+              icon: Icons.dns_rounded,
+              title: 'webdav.server_page_title'.tr(),
+              onTap: () => Get.to<void>(() => const WebDavConfigPage()),
+            ),
+          ),
+          const SizedBox(height: 12),
+          // 网络 / 缓存与播放 / 睡前定时。
           AppCard(
             padding: const EdgeInsets.symmetric(vertical: 4),
             child: Column(
               children: [
-                AppNavRow(
-                  icon: Icons.dns_rounded,
-                  title: 'webdav.server_page_title'.tr(),
-                  onTap: () => Get.to<void>(() => const WebDavConfigPage()),
-                ),
-                _divider(context),
                 AppNavRow(
                   icon: Icons.wifi_rounded,
                   title: 'webdav.network_page_title'.tr(),
@@ -61,7 +72,15 @@ class WebDavSettingsPage extends StatelessWidget {
                   title: 'webdav.sleep_page_title'.tr(),
                   onTap: () => Get.to<void>(() => const WebDavSettingsSleepPage()),
                 ),
-                _divider(context),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          // 外观与语言 / 存储 / 重复检查。
+          AppCard(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Column(
+              children: [
                 AppNavRow(
                   icon: Icons.palette_outlined,
                   title: 'webdav.appearance_page_title'.tr(),
@@ -97,5 +116,5 @@ class WebDavSettingsPage extends StatelessWidget {
   }
 
   Widget _divider(BuildContext context) =>
-      Padding(padding: const EdgeInsets.only(left: 64), child: Divider(height: 1, color: AppUi.divider(context)));
+      Padding(padding: const EdgeInsets.only(left: 72), child: Divider(height: 1, color: AppUi.divider(context)));
 }
