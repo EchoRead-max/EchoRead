@@ -168,7 +168,13 @@ void main() {
     expect(onlineUris.any((uri) => uri.startsWith('http')), isTrue);
 
     WebDavNetwork.status.value = WebDavNetworkType.offline;
-    await settle(250);
+    // 断网重装是异步链（状态监听 → 降级到缓存 → 重新装队列）：慢 CI 上固定
+    // 250ms 可能跑不完；轮询等真实信号，最长 20 秒（macOS runner 高负载时
+    // 5 秒仍可能不够，实测偶发只完成 1 次 load）。
+    final deadline = DateTime.now().add(const Duration(seconds: 20));
+    while (fake.loadSourceMaps.length <= 1 && DateTime.now().isBefore(deadline)) {
+      await settle(100);
+    }
 
     expect(fake.loadSourceMaps.length, greaterThan(1), reason: '断网后应重新装本地缓存队列');
     final offlineUris = _urisIn(fake.loadSourceMaps.last);
