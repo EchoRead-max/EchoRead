@@ -448,7 +448,7 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
       return _buildRowShell(
         context,
         icon: Icons.folder_rounded,
-        iconColor: const Color(0xFFE0A030),
+        iconColor: AppUi.folderAccent(context),
         name: entry.name,
         playing: now != null && now.bookPath == entry.hrefPath && player.playing,
         highlighted: now != null && now.bookPath == entry.hrefPath,
@@ -513,18 +513,18 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
     return GestureDetector(
       onLongPress: onLongPress,
       child: InkWell(
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(AppUi.radiusSmall),
         onTap: onTap,
         child: Container(
           padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
           decoration: BoxDecoration(
             color: highlighted ? AppUi.tint(context, primary, 0.09) : AppUi.cardColor(context),
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(AppUi.radiusSmall),
             boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
           ),
           child: Row(
             children: [
-              AppIconBox(icon: icon, color: dimmed ? AppUi.textTertiary(context) : iconColor, size: 40),
+              AppIconBox(icon: icon, color: dimmed ? AppUi.textTertiary(context) : iconColor),
               const SizedBox(width: 12),
               Expanded(
                 child: Text(
@@ -532,9 +532,9 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 14.5,
+                    fontSize: 16,
                     height: 1.3,
-                    fontWeight: highlighted ? FontWeight.w600 : FontWeight.w400,
+                    fontWeight: highlighted ? FontWeight.w600 : FontWeight.w500,
                     color: dimmed ? AppUi.textTertiary(context) : AppUi.textPrimary(context),
                   ),
                 ),

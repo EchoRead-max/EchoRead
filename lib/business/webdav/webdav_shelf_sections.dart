@@ -241,7 +241,8 @@ class ContinueListeningRow extends StatelessWidget {
         ),
         SizedBox(
           // 封面 + 间距 + 两行书名 + 百分比行，固定高度供横向 ListView 摆放。
-          height: _coverHeight + 6 + 32 + 4 + 16,
+          // 文本行高随系统字号缩放，避免 1.3 倍字号时书名/百分比被裁切。
+          height: _coverHeight + 6 + MediaQuery.textScalerOf(context).scale(34) + 4 + MediaQuery.textScalerOf(context).scale(17),
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
@@ -285,16 +286,19 @@ class ContinueListeningRow extends StatelessWidget {
                     right: 6,
                     bottom: 6,
                     child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
                       onTap: () => onPlay(entry),
-                      child: Container(
-                        width: 32,
-                        height: 32,
-                        decoration: BoxDecoration(
-                          gradient: AppUi.primaryGradient(context),
-                          shape: BoxShape.circle,
-                          boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Center(
+                          child: Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(color: AppUi.primary(context), shape: BoxShape.circle),
+                            child: const Icon(Icons.play_arrow_rounded, size: 22, color: Colors.white),
+                          ),
                         ),
-                        child: Icon(Icons.play_arrow_rounded, size: 20, color: Theme.of(context).colorScheme.onPrimary),
                       ),
                     ),
                   ),
@@ -306,12 +310,12 @@ class ContinueListeningRow extends StatelessWidget {
               title,
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12.5, height: 1.25, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+              style: TextStyle(fontSize: 13.5, height: 1.25, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
             ),
             const SizedBox(height: 4),
             Text(
               '${(fraction * 100).round()}%',
-              style: TextStyle(fontSize: 11, color: AppUi.textSecondary(context)),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppUi.primary(context)),
             ),
           ],
         ),

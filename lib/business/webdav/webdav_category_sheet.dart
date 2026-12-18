@@ -106,7 +106,7 @@ class _WebDavCategorySheetState extends State<WebDavCategorySheet> {
                     const SizedBox(height: 14),
                     Text(
                       'webdav.category_custom'.tr(),
-                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AppUi.textSecondary(context)),
+                      style: AppUi.sectionTitleStyle(context),
                     ),
                     const SizedBox(height: 6),
                     for (final name in _custom)
@@ -188,7 +188,7 @@ class _WebDavCategorySheetState extends State<WebDavCategorySheet> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
         decoration: BoxDecoration(
-          color: selected ? AppUi.tint(context, primary, 0.12) : Colors.transparent,
+          color: selected ? AppUi.primaryContainer(context) : Colors.transparent,
           borderRadius: BorderRadius.circular(12),
         ),
         child: Row(
@@ -201,7 +201,7 @@ class _WebDavCategorySheetState extends State<WebDavCategorySheet> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  fontSize: 14.5,
+                  fontSize: 15,
                   fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                   color: selected ? primary : AppUi.textPrimary(context),
                 ),

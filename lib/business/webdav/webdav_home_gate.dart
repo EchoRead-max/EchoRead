@@ -1,6 +1,6 @@
 import 'package:echoread/business/webdav/webdav_config_page.dart';
-import 'package:echoread/business/webdav/webdav_library_page.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
+import 'package:echoread/business/webdav/webdav_tab_shell.dart';
 import 'package:flutter/material.dart';
 
 /// App 的首屏：配置过 WebDAV 就直接进书架（无任何登录页）；
@@ -14,7 +14,14 @@ class WebDavHomeGate extends StatelessWidget {
     return ValueListenableBuilder<int>(
       valueListenable: WebDavStore.revision,
       builder: (context, _, __) {
-        if (WebDavStore.loadConfig() != null) return const WebDavLibraryPage();
+        final config = WebDavStore.loadConfig();
+        if (config != null) {
+          // 密码/账号/地址任一变化都重建主壳：Tab 页里缓存了 config，
+          // 只换同地址的密码时不能继续用旧页面的认证信息。
+          final shellKey =
+              '${config.baseUrl}|${config.username}|${config.password.hashCode}|${config.rememberPassword}';
+          return WebDavTabShell(key: ValueKey(shellKey), config: config);
+        }
         return const WebDavConfigPage();
       },
     );

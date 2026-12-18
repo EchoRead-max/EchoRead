@@ -46,8 +46,8 @@ class WebDavShelfFilterSheet extends StatefulWidget {
     required ValueChanged<ShelfFilterState> onChanged,
     required VoidCallback onReset,
   }) {
-    return showModalBottomSheet<void>(
-      context: context,
+    return showAppSheet<void>(
+      context,
       isScrollControlled: true,
       builder: (sheetContext) => WebDavShelfFilterSheet(
         state: state,
@@ -75,7 +75,7 @@ class _WebDavShelfFilterSheetState extends State<WebDavShelfFilterSheet> {
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
       child: Text(
         text,
-        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, letterSpacing: 0.4, color: AppUi.textSecondary(context)),
+        style: AppUi.sectionTitleStyle(context),
       ),
     );
   }
@@ -88,10 +88,24 @@ class _WebDavShelfFilterSheetState extends State<WebDavShelfFilterSheet> {
   }
 
   Widget _chip(BuildContext context, {required String label, required bool selected, required VoidCallback onTap}) {
+    final primary = Theme.of(context).colorScheme.primary;
     return ChoiceChip(
-      label: Text(label, style: const TextStyle(fontSize: 12.5)),
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+          color: selected ? primary : AppUi.textSecondary(context),
+        ),
+      ),
       selected: selected,
       onSelected: (_) => onTap(),
+      showCheckmark: false,
+      selectedColor: AppUi.primaryContainer(context),
+      backgroundColor: AppUi.fillColor(context),
+      side: BorderSide(color: selected ? primary.withValues(alpha: 0.5) : Colors.transparent),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
     );
   }
 
@@ -120,7 +134,7 @@ class _WebDavShelfFilterSheetState extends State<WebDavShelfFilterSheet> {
                   Expanded(
                     child: Text(
                       'webdav.filter_title'.tr(),
-                      style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+                      style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
                     ),
                   ),
                   TextButton(
@@ -128,7 +142,14 @@ class _WebDavShelfFilterSheetState extends State<WebDavShelfFilterSheet> {
                       widget.onReset();
                       Navigator.of(context).pop();
                     },
-                    child: Text('webdav.filter_reset'.tr(), style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                    child: Text(
+                      'webdav.filter_reset'.tr(),
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                    ),
                   ),
                 ],
               ),

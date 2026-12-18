@@ -42,7 +42,10 @@ import 'package:just_audio/just_audio.dart' show ProcessingState;
 /// 按一级目录分组。扫描结果存在本地，下次打开先显示上次的，再后台增量刷新。
 /// 「文件夹」：目录树逐级浏览。
 class WebDavLibraryPage extends StatefulWidget {
-  const WebDavLibraryPage({super.key});
+  const WebDavLibraryPage({super.key, this.embedded = false});
+
+  /// 嵌在五 Tab 主壳里：不重复显示迷你播放条/历史/统计/设置入口。
+  final bool embedded;
 
   @override
   State<WebDavLibraryPage> createState() => _WebDavLibraryPageState();
@@ -56,10 +59,6 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
   /// 去文件夹视图。
   static const int _maxDrillDown = 40;
   static const int _scanConcurrency = 6;
-
-  /// 书格下方两行标题 + 一行副标题 + 细进度条的高度。
-  static const double _tileTextHeight = 74;
-  static const double _tileGap = 14;
 
   WebDavConfig? _config;
   late bool _folderView;
@@ -691,7 +690,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         AppSheetAction(
           icon: _favorites.contains(book.path) ? Icons.star_outline_rounded : Icons.star_rounded,
           label: _favorites.contains(book.path) ? 'webdav.fav_remove'.tr() : 'webdav.fav_add'.tr(),
-          color: _favorites.contains(book.path) ? null : const Color(0xFFE8A33D),
+          color: _favorites.contains(book.path) ? null : AppUi.star(context),
           onTap: () {
             WebDavStore.toggleFavorite(book.path);
             if (mounted) setState(() => _favorites = WebDavStore.loadFavorites());
@@ -761,10 +760,12 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
           onTap: _showFilterSheet,
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 180),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+            constraints: const BoxConstraints(minHeight: 44),
+            alignment: Alignment.centerLeft,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             decoration: BoxDecoration(
               color: active ? AppUi.tint(context, primary, 0.12) : AppUi.fillColor(context),
-              borderRadius: BorderRadius.circular(17),
+              borderRadius: BorderRadius.circular(22),
               border: active ? Border.all(color: primary.withValues(alpha: 0.5)) : null,
             ),
             child: Row(
@@ -849,8 +850,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
                 // 没网时网络状态条已经说明了情况，不再叠一条「上次扫描结果」。
                 if (_stale && !WebDavNetwork.isOffline) _buildStaleBanner(context),
                 WebDavNetworkBanner(onRetry: () => _scanBooks(force: true)),
-                // 视图切换条必须常驻：只在书架列表里渲染的话，切到文件夹视图就没了入口。
-                _buildViewSwitch(context),
+                // 视图切换收进顶栏文字（书架 / 文件夹），不再占一整条 segmented 卡片。
                 if (!_folderView) _buildFilterBar(context),
                 Expanded(
                   child: _folderView
@@ -866,7 +866,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
                 ),
               ],
             ),
-      bottomNavigationBar: const WebDavMiniPlayer(),
+      bottomNavigationBar: widget.embedded ? null : const WebDavMiniPlayer(),
     );
   }
 
@@ -877,6 +877,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       surfaceTintColor: Colors.transparent,
       elevation: 0,
       scrolledUnderElevation: 0,
+      toolbarHeight: 64,
       titleSpacing: AppUi.gutter,
       title: _searching
           ? TextField(
@@ -893,11 +894,26 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
                 border: InputBorder.none,
               ),
             )
-          : Text(
-              'webdav.title'.tr(),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+          : Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'webdav.title'.tr(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppUi.pageTitleStyle(context),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 200),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerRight,
+                    child: _buildViewToggle(context),
+                  ),
+                ),
+              ],
             ),
       actions: [
         if (_searching)
@@ -916,24 +932,26 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
             icon: Icon(Icons.search_rounded, color: AppUi.textPrimary(context)),
             onPressed: () => setState(() => _searching = true),
           ),
-          IconButton(
-            tooltip: 'webdav.history_title'.tr(),
-            style: IconButton.styleFrom(backgroundColor: Colors.transparent),
-            icon: Icon(Icons.history_rounded, color: AppUi.textPrimary(context)),
-            onPressed: _openHistory,
-          ),
-          IconButton(
-            tooltip: 'webdav.stats_title'.tr(),
-            style: IconButton.styleFrom(backgroundColor: Colors.transparent),
-            icon: Icon(Icons.insights_rounded, color: AppUi.textPrimary(context)),
-            onPressed: () => Get.to<void>(() => const WebDavStatsPage()),
-          ),
-          IconButton(
-            tooltip: 'webdav.config_title'.tr(),
-            style: IconButton.styleFrom(backgroundColor: Colors.transparent),
-            icon: Icon(Icons.settings_rounded, color: AppUi.textPrimary(context)),
-            onPressed: _openSettings,
-          ),
+          if (!widget.embedded) ...[
+            IconButton(
+              tooltip: 'webdav.history_title'.tr(),
+              style: IconButton.styleFrom(backgroundColor: Colors.transparent),
+              icon: Icon(Icons.history_rounded, color: AppUi.textPrimary(context)),
+              onPressed: _openHistory,
+            ),
+            IconButton(
+              tooltip: 'webdav.stats_title'.tr(),
+              style: IconButton.styleFrom(backgroundColor: Colors.transparent),
+              icon: Icon(Icons.insights_rounded, color: AppUi.textPrimary(context)),
+              onPressed: () => Get.to<void>(() => const WebDavStatsPage()),
+            ),
+            IconButton(
+              tooltip: 'webdav.config_title'.tr(),
+              style: IconButton.styleFrom(backgroundColor: Colors.transparent),
+              icon: Icon(Icons.settings_rounded, color: AppUi.textPrimary(context)),
+              onPressed: _openSettings,
+            ),
+          ],
         ],
         const SizedBox(width: 6),
       ],
@@ -948,26 +966,28 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
 
   Widget _buildStaleBanner(BuildContext context) {
     final color = AppUi.warning(context);
-    return Material(
-      color: AppUi.tint(context, color, 0.16),
-      child: Padding(
-        padding: const EdgeInsets.only(left: 16),
-        child: Row(
-          children: [
-            Icon(Icons.cloud_off_outlined, size: 16, color: color),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                'webdav.offline_stale'.tr(),
-                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: color),
-              ),
+    return Container(
+      margin: const EdgeInsets.fromLTRB(AppUi.gutter, 8, AppUi.gutter, 0),
+      decoration: BoxDecoration(
+        color: AppUi.tint(context, color, 0.14),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      padding: const EdgeInsets.only(left: 14),
+      child: Row(
+        children: [
+          Icon(Icons.cloud_off_outlined, size: 16, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'webdav.offline_stale'.tr(),
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: color),
             ),
-            TextButton(
-              onPressed: () => _scanBooks(force: true),
-              child: Text('webdav.retry'.tr(), style: TextStyle(fontWeight: FontWeight.w600, color: color)),
-            ),
-          ],
-        ),
+          ),
+          TextButton(
+            onPressed: () => _scanBooks(force: true),
+            child: Text('webdav.retry'.tr(), style: TextStyle(fontWeight: FontWeight.w600, color: color)),
+          ),
+        ],
       ),
     );
   }
@@ -1035,13 +1055,6 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       offlineOf: (path) => _cacheComplete.contains(path),
       categoryOf: WebDavStore.categoryOf,
     );
-    final tileWidth = (MediaQuery.sizeOf(context).width - AppUi.gutter * 2 - _tileGap * 2) / 3;
-    final gridDelegate = SliverGridDelegateWithFixedCrossAxisCount(
-      crossAxisCount: 3,
-      mainAxisSpacing: _tileGap,
-      crossAxisSpacing: _tileGap,
-      mainAxisExtent: tileWidth * 4 / 3 + _tileTextHeight,
-    );
     final slivers = <Widget>[
       SliverToBoxAdapter(child: _buildContinueRow(context)),
       SliverToBoxAdapter(child: _buildSleepStopStrip(context)),
@@ -1057,8 +1070,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       );
       slivers.add(SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-        sliver: SliverGrid.builder(
-          gridDelegate: gridDelegate,
+        sliver: SliverList.builder(
           itemBuilder: (context, index) => _buildTile(context, pinned[index]),
           itemCount: pinned.length,
         ),
@@ -1066,11 +1078,10 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     }
     if (sections.length > 12) {
       // 每本书自成一级目录的书源（几百本书）：分节标题会把书架拆成
-      // 「一节一本」的长列表——合并成一个 3 列大网格，书名照常显示在书格下方。
+      // 「一节一本」的长列表——合并成一个纵向书行列表，书名与状态照常显示在书行里。
       slivers.add(SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-        sliver: SliverGrid.builder(
-          gridDelegate: gridDelegate,
+        sliver: SliverList.builder(
           itemBuilder: (context, index) => _buildTile(context, unpinned[index]),
           itemCount: unpinned.length,
         ),
@@ -1092,8 +1103,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         );
         slivers.add(SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-          sliver: SliverGrid.builder(
-            gridDelegate: gridDelegate,
+          sliver: SliverList.builder(
             itemBuilder: (context, index) => _buildTile(context, section.books[index]),
             itemCount: section.books.length,
           ),
@@ -1106,9 +1116,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 56),
-            child: Center(
-              child: Text('webdav.search_empty'.tr(), style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
-            ),
+            child: AppStateView(icon: Icons.search_off_rounded, message: 'webdav.search_empty'.tr()),
           ),
         ),
       );
@@ -1145,10 +1153,9 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     return label.isEmpty ? 'webdav.sort_recent'.tr() : '$label · $count';
   }
 
-  /// 搜索时：所有结果排成纵向网格（筛选条件与搜索 AND 叠加；不分节）。
+  /// 搜索时：所有结果排成纵向书行列表（筛选条件与搜索 AND 叠加；不分节）。
   List<Widget> _buildResultSlivers(BuildContext context) {
     final results = _filtered();
-    final tileWidth = (MediaQuery.sizeOf(context).width - AppUi.gutter * 2 - _tileGap * 2) / 3;
     return [
       SliverToBoxAdapter(child: _buildContinueRow(context)),
       SliverToBoxAdapter(child: _buildSleepStopStrip(context)),
@@ -1160,13 +1167,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       ),
       SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-        sliver: SliverGrid.builder(
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 3,
-            mainAxisSpacing: _tileGap,
-            crossAxisSpacing: _tileGap,
-            mainAxisExtent: tileWidth * 4 / 3 + _tileTextHeight,
-          ),
+        sliver: SliverList.builder(
           itemCount: results.length,
           itemBuilder: (context, index) => _buildTile(context, results[index]),
         ),
@@ -1175,9 +1176,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         SliverToBoxAdapter(
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 56),
-            child: Center(
-              child: Text('webdav.search_empty'.tr(), style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
-            ),
+            child: AppStateView(icon: Icons.search_off_rounded, message: 'webdav.search_empty'.tr()),
           ),
         ),
       const SliverToBoxAdapter(child: SizedBox(height: 24)),
@@ -1213,48 +1212,56 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       status = null;
     }
 
-    final String subtitle;
-    final double? fraction;
+    // 作者/演播：参考书行的灰色副标题。来源（目录名）由 status 行进阶层级表达。
+    final subtitle = [
+      if (author.isNotEmpty) author,
+      if (narrator.isNotEmpty) '${'webdav.narrator'.tr()} $narrator',
+    ].join(' · ');
+    final String statusLine;
     if (progress == null) {
-      // 文件夹名里带了演播的话一起显示：「作者 · 演播 XXX」。
-      subtitle = [
-        if (author.isNotEmpty) author,
-        if (narrator.isNotEmpty) '${'webdav.narrator'.tr()} $narrator',
-      ].join(' · ');
-      fraction = null;
+      statusLine = 'webdav.not_listened'.tr();
     } else if (progress.isFinished) {
       // 「x月x日听完 · n 集」：听完时间和当时的整本进度。
       final finishedAt = DateTime.tryParse(progress.updatedAt);
-      subtitle = [
+      statusLine = [
         'webdav.finished_at'.tr(namedArgs: {'date': finishedAt == null ? 'webdav.finished'.tr() : monthDayText(finishedAt)}),
         'webdav.chapter_count'.tr(namedArgs: {'n': '${progress.fileCount}'}),
       ].join(' · ');
-      fraction = 1;
     } else {
-      subtitle = '${'webdav.file_short'.tr()} ${_currentIndex(progress) + 1}/${progress.fileCount} · ${AppUi.formatSeconds(progress.positionInFile)}';
-      fraction = progress.fraction;
+      statusLine =
+          '${'webdav.file_short'.tr()} ${_currentIndex(progress) + 1}/${progress.fileCount} · ${AppUi.formatSeconds(progress.positionInFile)}';
     }
+    final fraction = progress == null ? null : (progress.isFinished ? 1.0 : progress.fraction);
 
+    final playingBook = WebDavPlayback.nowPlaying()?.bookPath == book.path &&
+        player.playing &&
+        player.processingState != ProcessingState.completed;
     return _BookTile(
       title: _titleOf(book),
       subtitle: subtitle,
-      fraction: fraction,
+      statusLine: statusLine,
       status: status,
       favorite: _favorites.contains(book.path),
-      playing: WebDavPlayback.nowPlaying()?.bookPath == book.path &&
-          player.playing &&
-          player.processingState != ProcessingState.completed,
+      playing: playingBook,
       cover: BookCover(
         bookPath: book.path,
         config: config,
         metaCoverUrl: meta?.coverUrl ?? '',
         label: _titleOf(book),
-        radius: 12,
+        radius: AppUi.rowCoverRadius,
         // T017：未听不传（无角标），在听传 fraction（百分比角标），听完传 1（「完」角标）。
         progressFraction: fraction,
       ),
       onTap: () => _openBook(book),
       onLongPress: () => _showBookActions(book),
+      onPlay: () {
+        if (playingBook) {
+          WebDavPlayback.noteUserPause();
+          unawaited(PlayerUtils.pause());
+        } else {
+          unawaited(_continueBook(book.path, _titleOf(book)));
+        }
+      },
     );
   }
 
@@ -1343,184 +1350,198 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     );
   }
 
-  Widget _buildViewSwitch(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(AppUi.gutter, 12, AppUi.gutter, 4),
-      child: Container(
-        padding: const EdgeInsets.all(4),
-        decoration: BoxDecoration(color: AppUi.fillColor(context), borderRadius: BorderRadius.circular(15)),
-        child: Row(
-          children: [
-            _buildSegment(
-              context,
-              icon: Icons.auto_stories_outlined,
-              label: 'webdav.view_books'.tr(),
-              selected: !_folderView,
-              onTap: () => _setFolderView(false),
-            ),
-            _buildSegment(
-              context,
-              icon: Icons.folder_rounded,
-              label: 'webdav.view_folders'.tr(),
-              selected: _folderView,
-              onTap: () => _setFolderView(true),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSegment(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    required bool selected,
-    required VoidCallback onTap,
-  }) {
+  /// 顶栏「书架 / 文件夹」文字切换：选中项珊瑚色，未选中灰色；
+  /// 每侧保持 44pt 命中高度，替代旧版大 segmented 卡片。
+  Widget _buildViewToggle(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
-    return Expanded(
-      child: GestureDetector(
+    Widget label(String key, bool selected, VoidCallback onTap) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
         onTap: onTap,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          padding: const EdgeInsets.symmetric(vertical: 9),
-          decoration: BoxDecoration(
-            color: selected ? AppUi.cardColor(context) : Colors.transparent,
-            borderRadius: BorderRadius.circular(11),
-          ),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 17, color: selected ? primary : AppUi.textTertiary(context)),
-              const SizedBox(width: 6),
-              // 系统字号调大或译文较长时省略号截断，不让这一格横向溢出。
-              Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: selected ? AppUi.textPrimary(context) : AppUi.textTertiary(context),
-                  ),
-                ),
-              ),
-            ],
+        child: Container(
+          constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+          alignment: Alignment.center,
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: Text(
+            key.tr(),
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: selected ? primary : AppUi.textSecondary(context),
+            ),
           ),
         ),
-      ),
+      );
+    }
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        label('webdav.view_books_short', !_folderView, () => _setFolderView(false)),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Text('/', style: TextStyle(fontSize: 14, color: AppUi.textTertiary(context))),
+        ),
+        label('webdav.view_folders_short', _folderView, () => _setFolderView(true)),
+      ],
     );
   }
 }
 
-/// 书架/搜索结果里的一个书格：封面（带状态角标）+ 标题 + 进度。
+/// 书架/搜索结果里的一个书行（参考列表书架）：3:4 封面 + 书名/作者/状态 + 圆形播放键。
 class _BookTile extends StatelessWidget {
   const _BookTile({
     required this.title,
     required this.subtitle,
-    required this.fraction,
+    required this.statusLine,
     required this.status,
     required this.playing,
     required this.cover,
     required this.onTap,
     required this.onLongPress,
+    required this.onPlay,
     this.favorite = false,
   });
 
   final String title;
   final String subtitle;
-  final double? fraction;
+
+  /// 珊瑚色状态行：集数/进度/未收听。
+  final String statusLine;
   final Widget? status;
   final bool playing;
   final Widget cover;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
+  final VoidCallback onPlay;
 
   /// 已置顶：封面上加个星标。
   final bool favorite;
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(12);
-    return GestureDetector(
-      onTap: onTap,
-      onLongPress: onLongPress,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Expanded(
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
-              ),
-              child: ClipRRect(
-                borderRadius: radius,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    cover,
-                    if (favorite)
-                      Positioned(
-                        top: 6,
-                        left: 6,
-                        child: Container(
-                          padding: const EdgeInsets.all(3),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.35),
-                            borderRadius: BorderRadius.circular(9),
+    final primary = Theme.of(context).colorScheme.primary;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: GestureDetector(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        behavior: HitTestBehavior.opaque,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            SizedBox(
+              // 3:4 竖版封面：约 62×82，圆角 10。
+              width: 62,
+              child: AspectRatio(
+                aspectRatio: 3 / 4,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(AppUi.rowCoverRadius),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      cover,
+                      if (favorite)
+                        Positioned(
+                          top: 4,
+                          left: 4,
+                          child: Container(
+                            padding: const EdgeInsets.all(2),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.35),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Icon(Icons.star_rounded, size: 12, color: AppUi.star(context)),
                           ),
-                          child: const Icon(Icons.star_rounded, size: 14, color: Color(0xFFFFC53D)),
                         ),
-                      ),
-                    if (playing)
-                      Positioned(
-                        top: 6,
-                        right: 6,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.45),
-                            borderRadius: BorderRadius.circular(10),
+                      if (playing)
+                        Positioned(
+                          top: 4,
+                          right: 4,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.45),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: const PlayingIndicator(playing: true, color: Colors.white),
                           ),
-                          child: const PlayingIndicator(playing: true, color: Colors.white),
                         ),
-                      ),
-                    ?status,
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            title,
-            maxLines: 2,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 13, height: 1.25, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            subtitle,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(fontSize: 11.5, color: AppUi.textSecondary(context)),
-          ),
-          if (fraction != null) ...[
-            const SizedBox(height: 6),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: LinearProgressIndicator(
-                value: fraction,
-                minHeight: 3,
-                color: Theme.of(context).colorScheme.primary,
-                backgroundColor: AppUi.fillColor(context),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 17,
+                      height: 1.22,
+                      fontWeight: FontWeight.w600,
+                      color: AppUi.textPrimary(context),
+                    ),
+                  ),
+                  if (subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 13, color: AppUi.textSecondary(context)),
+                    ),
+                  ],
+                  const SizedBox(height: 5),
+                  Text(
+                    statusLine,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: AppUi.statusSize,
+                      fontWeight: FontWeight.w500,
+                      color: primary,
+                    ),
+                  ),
+                  if (status != null) ...[
+                    const SizedBox(height: 5),
+                    status!,
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            // 视觉 44pt 圆钮：命中区与视觉尺寸一致，避免只有中间 40pt 可点。
+            SizedBox(
+              key: ValueKey<String>('book_play_$title'),
+              width: 44,
+              height: 44,
+              child: Material(
+                color: primary,
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: onPlay,
+                  child: SizedBox(
+                    width: 44,
+                    height: 44,
+                    child: Icon(
+                      playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: 24,
+                    ),
+                  ),
+                ),
               ),
             ),
           ],
-        ],
+        ),
       ),
     );
   }
