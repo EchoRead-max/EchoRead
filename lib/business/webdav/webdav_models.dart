@@ -52,6 +52,40 @@ class WebDavHref {
   }
 }
 
+/// 一本书的唯一身份：书库隔离键（服务器/根路径/账号）+ 书路径。
+///
+/// 两台服务器可以存在完全相同的书路径，只比 [bookPath] 会把两本不同的书当成
+/// 同一本（串队列、串进度、串封面、串统计）。所有「当前播放的是不是这本书」
+/// 的判断都必须走 [BookIdentity]。
+class BookIdentity {
+  const BookIdentity({required this.scopeKey, required this.bookPath});
+
+  /// 书库隔离键，见 [WebDavApi.scopeKey]；旧版本没有隔离的数据为空串。
+  final String scopeKey;
+  final String bookPath;
+
+  bool get isEmpty => bookPath.isEmpty;
+
+  /// 旧数据（scope 为空）按 [currentScopeKey] 兼容：只有当前配置的那本书才算同一本。
+  bool matches(BookIdentity other, {String currentScopeKey = ''}) {
+    if (bookPath.isEmpty || bookPath != other.bookPath) return false;
+    if (scopeKey == other.scopeKey) return true;
+    if (scopeKey.isEmpty && other.scopeKey == currentScopeKey) return true;
+    if (other.scopeKey.isEmpty && scopeKey == currentScopeKey) return true;
+    return false;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BookIdentity && other.scopeKey == scopeKey && other.bookPath == bookPath;
+
+  @override
+  int get hashCode => Object.hash(scopeKey, bookPath);
+
+  @override
+  String toString() => '$scopeKey|$bookPath';
+}
+
 /// WebDAV 服务器配置。
 class WebDavConfig {
   static const String schemeHttp = 'http';
@@ -483,6 +517,7 @@ class WebDavSleepStop {
   const WebDavSleepStop({
     required this.bookPath,
     required this.bookName,
+    this.scopeKey = '',
     required this.startFilePath,
     required this.startPosition,
     required this.stopFilePath,
@@ -493,6 +528,11 @@ class WebDavSleepStop {
 
   final String bookPath;
   final String bookName;
+
+  /// 这本书属于哪个书库；旧数据为空，按当前配置兼容。
+  final String scopeKey;
+
+  BookIdentity get identity => BookIdentity(scopeKey: scopeKey, bookPath: bookPath);
 
   /// 定时开始时的文件（相对书目录的路径）和文件内位置（秒）。
   final String startFilePath;
@@ -513,6 +553,7 @@ class WebDavSleepStop {
   Map<String, dynamic> toJson() => {
         'bookPath': bookPath,
         'bookName': bookName,
+        'scope': scopeKey,
         'startFile': startFilePath,
         'startPos': startPosition,
         'stopFile': stopFilePath,
@@ -530,6 +571,7 @@ class WebDavSleepStop {
       return WebDavSleepStop(
         bookPath: bookPath,
         bookName: (json['bookName'] ?? '') as String,
+        scopeKey: (json['scope'] ?? '') as String,
         startFilePath: (json['startFile'] ?? '') as String,
         startPosition: number(json['startPos']),
         stopFilePath: (json['stopFile'] ?? '') as String,

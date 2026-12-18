@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/webdav/webdav_book_detail_page.dart';
 import 'package:echoread/business/webdav/webdav_home_gate.dart';
 import 'package:echoread/business/webdav/webdav_metadata.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
@@ -9,12 +10,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' hide Trans;
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 书架书行（参考列表书架）的回归：
-/// 3:4 封面、书名/作者/状态行层级、圆形播放键命中区、长按菜单。
+/// 书架 3 列书格回归：
+/// 前 3 本同一行、第 4 本下一行、封面 3:4、书格没有播放键、点书格进详情、长按菜单。
 ///
 /// 测试环境没加载翻译，界面文字显示的是键名（如 webdav.not_listened）。
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  final bookNames = ['测试书', '测试书二', '测试书三', '测试书四', '测试书五'];
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({
@@ -29,14 +32,14 @@ void main() {
       }),
       'webdav_shelf': jsonEncode({
         'at': '2026-12-18T10:00:00.000',
-        'top': {'/dav': 'book'},
+        'top': {'/dav': 'cat'},
         'books': [
-          {'p': '/dav/测试书', 'n': '测试书', 's': '测试书'},
+          for (final name in bookNames) {'p': '/dav/$name', 'n': name, 's': '分类'},
         ],
       }),
     });
     SPUtils.prefs = await SharedPreferences.getInstance();
-    // 作者/演播走刮削元数据（书架行第二行）。
+    // 作者/演播走刮削元数据（书格作者行）。
     WebDavMetadata.save(
       '/dav/测试书',
       const WebDavMeta(
@@ -50,67 +53,90 @@ void main() {
   });
 
   Future<void> pumpLibrary(WidgetTester tester) async {
+    // 默认 800x600 放不下两行 3:4 书格（第二行在缓存区外不会被构树）；调高测试窗口。
+    tester.view.physicalSize = const Size(800, 1400);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
     await tester.pumpWidget(GetMaterialApp(home: const WebDavHomeGate()));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 600));
   }
 
-  /// 书行里的书名（17pt/600），不是上面分节标题（13.5pt）。
-  Finder rowTitle() => find.byWidgetPredicate(
-        (widget) => widget is Text && widget.data == '测试书' && widget.style?.fontSize == 17,
+  /// 书格里的书名（15pt/600），不是分节标题（13.5pt）。
+  Finder gridTitle(String name) => find.byWidgetPredicate(
+        (widget) => widget is Text && widget.data == name && widget.style?.fontSize == 15,
       );
 
-  testWidgets('书行结构：3:4 封面、17pt 书名、13pt 作者行、珊瑚状态行', (tester) async {
+  testWidgets('3 列书格：前 3 本同一行、第 4 本下一行、封面 3:4', (tester) async {
     await pumpLibrary(tester);
 
-    expect(rowTitle(), findsOneWidget);
-    final title = tester.widget<Text>(rowTitle());
+    expect(gridTitle('测试书'), findsOneWidget);
+    final covers = find.byType(BookCover);
+    final first = tester.getRect(covers.at(0));
+    final second = tester.getRect(covers.at(1));
+    final third = tester.getRect(covers.at(2));
+    final fourth = tester.getRect(covers.at(3));
+
+    expect(first.top, closeTo(second.top, 0.5), reason: '前 3 本应在同一行');
+    expect(second.top, closeTo(third.top, 0.5));
+    expect(first.left, lessThan(second.left));
+    expect(second.left, lessThan(third.left));
+    expect(fourth.top, greaterThan(first.top + 10), reason: '第 4 本应换到下一行');
+
+    // 封面 3:4；三列等宽。
+    expect(first.width / first.height, closeTo(3 / 4, 0.02));
+    expect(second.width, closeTo(first.width, 0.5));
+    expect(third.width, closeTo(first.width, 0.5));
+
+    final title = tester.widget<Text>(gridTitle('测试书'));
     expect(title.style?.fontWeight, FontWeight.w600);
     expect(title.maxLines, 2);
 
-    // 3:4 封面（约 62 宽）。
-    final cover = find.byType(BookCover).first;
-    final coverSize = tester.getSize(cover);
-    expect(coverSize.width / coverSize.height, closeTo(3 / 4, 0.02));
-    expect(coverSize.width, closeTo(62, 0.5));
-
-    // 作者/演播 13pt 次级色。
+    // 作者/演播 12pt 次级色。
     final authorLine = find.text('作者甲 · webdav.narrator 演播乙');
     expect(authorLine, findsOneWidget);
-    expect(tester.widget<Text>(authorLine).style?.fontSize, 13);
+    expect(tester.widget<Text>(authorLine).style?.fontSize, 12);
 
-    // 未收听状态行 13pt 珊瑚色。
-    final status = find.text('webdav.not_listened');
-    expect(status, findsOneWidget);
+    // 未收听状态行 12pt 珊瑚色。
+    final status = find.text('webdav.not_listened').first;
     final statusText = tester.widget<Text>(status);
-    expect(statusText.style?.fontSize, 13);
+    expect(statusText.style?.fontSize, 12);
     expect(statusText.style?.color, Theme.of(tester.element(status)).colorScheme.primary);
   });
 
-  testWidgets('圆形播放键在右侧，命中区不小于 44pt', (tester) async {
+  testWidgets('书格没有播放按钮；点书格进入详情', (tester) async {
     await pumpLibrary(tester);
 
-    final hit = find.byKey(const ValueKey<String>('book_play_测试书'));
-    expect(hit, findsOneWidget);
-    final size = tester.getSize(hit);
-    expect(size.width, greaterThanOrEqualTo(44));
-    expect(size.height, greaterThanOrEqualTo(44));
-    expect(find.descendant(of: hit, matching: find.byIcon(Icons.play_arrow_rounded)), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('book_play_测试书')), findsNothing);
+    expect(find.byIcon(Icons.play_arrow_rounded), findsNothing, reason: '书格不应再有播放按钮');
 
-    // 位于书行文字区右侧。
-    final hitRect = tester.getRect(hit);
-    final titleRect = tester.getRect(rowTitle());
-    expect(hitRect.left, greaterThan(titleRect.right));
+    await tester.tap(find.byType(BookCover).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(WebDavBookDetailPage), findsOneWidget);
   });
 
-  testWidgets('长按书行弹出统一操作面板', (tester) async {
+  testWidgets('长按书格弹出统一操作面板', (tester) async {
     await pumpLibrary(tester);
 
-    await tester.longPress(rowTitle());
+    await tester.longPress(find.byType(BookCover).first);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
 
     expect(find.byType(AppSheetHeader), findsOneWidget);
     expect(find.text('webdav.open_detail'), findsOneWidget);
+  });
+
+  testWidgets('1.3 倍系统字号：书格不溢出、书名/状态仍可见', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await pumpLibrary(tester);
+
+    // RenderFlex overflow 在 debug 下会作为异常抛出：这里必须为空。
+    expect(tester.takeException(), isNull, reason: '1.3 倍字号下书格不能溢出');
+    expect(gridTitle('测试书'), findsOneWidget);
+    expect(gridTitle('测试书四'), findsOneWidget, reason: '第二行书格仍要完整显示');
+    expect(find.byKey(const ValueKey<String>('book_play_测试书')), findsNothing);
   });
 }

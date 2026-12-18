@@ -82,7 +82,7 @@ void main() async {
           await PlayerUtils.pause();
         } else {
           WebDavPlayback.noteUserPlay();
-          unawaited(PlayerUtils.play());
+          PlayerUtils.startPlayback();
         }
       case 'next':
         if (player.hasNext) await PlayerUtils.next();

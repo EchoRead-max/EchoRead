@@ -85,7 +85,7 @@ class _PlayerState extends State<Player> {
       return;
     }
     WebDavPlayback.noteUserPlay();
-    unawaited(PlayerUtils.play());
+    PlayerUtils.startPlayback();
   }
 
   void _onSeek(Duration target) {
@@ -214,7 +214,7 @@ class _PlayerState extends State<Player> {
     }
     final target = (now.fileIndex + delta).clamp(0, now.fileCount - 1);
     await WebDavPlayback.seekTo(target);
-    if (!player.playing) unawaited(PlayerUtils.play());
+    if (!player.playing) PlayerUtils.startPlayback();
   }
 
   void _openQueue() {

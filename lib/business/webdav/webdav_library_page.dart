@@ -118,6 +118,18 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
   /// 播放器当前是否在播：前后台切换回来时据此恢复 5 秒刷新节拍。
   bool _playing = false;
 
+  /// 当前书库隔离键；没有配置时为空（旧数据兼容）。
+  String get _scopeKey {
+    final config = _config;
+    return config == null ? WebDavStore.currentScopeKey : WebDavApi(config).scopeKey;
+  }
+
+  /// 书架上这本书的身份（当前书库 + 路径）。
+  BookIdentity _identityOf(String bookPath) => BookIdentity(scopeKey: _scopeKey, bookPath: bookPath);
+
+  /// [bookPath] 这本书是不是播放器里当前那一本（同路径不同书库不算）。
+  bool _isCurrentBook(String bookPath) => WebDavPlayback.isPlaying(_identityOf(bookPath));
+
   @override
   void initState() {
     super.initState();
@@ -137,6 +149,9 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     });
     _cacheSub = eventBus.on<WebDavCacheEvent>().listen((event) {
       if (!mounted) return;
+      // 别的书库同路径书的下载进度不能点亮当前书架的缓存角标。
+      final scope = _config == null ? null : WebDavApi(_config!).scopeKey;
+      if (event.scopeKey.isNotEmpty && scope != null && event.scopeKey != scope) return;
       if (event.finished) {
         unawaited(_refreshCacheCounts());
       } else {
@@ -307,7 +322,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         _restoredFromDisk = false;
       });
       _refreshRowCaches();
-      BookCover.resetFailures();
+      BookCover.resetFailures(scopeKey: WebDavApi(config).scopeKey);
       WebDavStore.saveShelf(jsonEncode({
         'at': DateTime.now().toIso8601String(),
         'top': kinds,
@@ -479,8 +494,8 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     final token = ++_continuingToken;
     try {
       final loaded = WebDavPlayback.nowPlaying();
-      // 出错后的队列是空的（空闲态），不能直接 play，要走下面重新载入。
-      if (loaded != null && loaded.bookPath == bookPath && player.processingState != ProcessingState.idle) {
+      // 出错后的队列是空的，不能直接 play，要走下面重新载入。
+      if (loaded != null && _isCurrentBook(bookPath) && player.processingState != ProcessingState.idle) {
         // 播到末尾（completed）时 play() 是空操作：回卷到开头重播。
         if (player.processingState == ProcessingState.completed) {
           await WebDavPlayback.replayFromStart();
@@ -488,7 +503,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
           if (WebDavStore.loadProgress(bookPath, scopeKey: WebDavApi(config).scopeKey)?.isFinished == true) {
             await WebDavPlayback.seekTo(0);
           }
-          unawaited(PlayerUtils.play());
+          PlayerUtils.startPlayback();
         }
         if (!mounted || token != _continuingToken) return;
         await _push(const Player());
@@ -607,8 +622,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
   }
 
   Future<void> _clearBookCache(ShelfBook book) async {
-    final playingPath = WebDavPlayback.nowPlaying()?.bookPath;
-    if (playingPath == book.path) {
+    if (_isCurrentBook(book.path)) {
       await _showPlayingBookWarning();
       if (!mounted) return;
     }
@@ -1032,6 +1046,30 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     );
   }
 
+  /// 3 列书格（置顶/分节/搜索/平铺全部共用）。书格高度按封面宽度 + 两行书名 +
+  /// 作者/状态行计算；系统字号放大时文字区一起变高，避免 1.3 倍字号溢出。
+  SliverGridDelegateWithFixedCrossAxisCount _gridDelegate(BuildContext context) {
+    const spacing = 12.0;
+    final available = MediaQuery.sizeOf(context).width - AppUi.gutter * 2;
+    final tileWidth = math.max(72.0, (available - spacing * 2) / 3);
+    final scale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.5);
+    const textBase = 82.0;
+    return SliverGridDelegateWithFixedCrossAxisCount(
+      crossAxisCount: 3,
+      crossAxisSpacing: spacing,
+      mainAxisSpacing: 14,
+      mainAxisExtent: tileWidth * 4 / 3 + 8 + textBase * scale,
+    );
+  }
+
+  Widget _gridOf(BuildContext context, List<ShelfBook> books) {
+    return SliverGrid.builder(
+      gridDelegate: _gridDelegate(context),
+      itemCount: books.length,
+      itemBuilder: (context, index) => _buildTile(context, books[index]),
+    );
+  }
+
   List<Widget> _buildShelfSlivers(BuildContext context) {
     final favSet = _favorites.toSet();
     final state = _shelfFilterState;
@@ -1070,21 +1108,15 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       );
       slivers.add(SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-        sliver: SliverList.builder(
-          itemBuilder: (context, index) => _buildTile(context, pinned[index]),
-          itemCount: pinned.length,
-        ),
+        sliver: _gridOf(context, pinned),
       ));
     }
     if (sections.length > 12) {
       // 每本书自成一级目录的书源（几百本书）：分节标题会把书架拆成
-      // 「一节一本」的长列表——合并成一个纵向书行列表，书名与状态照常显示在书行里。
+      // 「一节一本」的长列表——合并成一个 3 列书格列表，书名与状态照常显示。
       slivers.add(SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-        sliver: SliverList.builder(
-          itemBuilder: (context, index) => _buildTile(context, unpinned[index]),
-          itemCount: unpinned.length,
-        ),
+        sliver: _gridOf(context, unpinned),
       ));
     } else {
       for (final section in sections) {
@@ -1103,10 +1135,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
         );
         slivers.add(SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-          sliver: SliverList.builder(
-            itemBuilder: (context, index) => _buildTile(context, section.books[index]),
-            itemCount: section.books.length,
-          ),
+          sliver: _gridOf(context, section.books),
         ));
       }
     }
@@ -1167,10 +1196,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       ),
       SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
-        sliver: SliverList.builder(
-          itemCount: results.length,
-          itemBuilder: (context, index) => _buildTile(context, results[index]),
-        ),
+        sliver: _gridOf(context, results),
       ),
       if (results.isEmpty)
         SliverToBoxAdapter(
@@ -1194,22 +1220,14 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     final author = meta?.author ?? '';
     final narrator = meta?.narrator ?? '';
 
-    final Widget? status;
+    // 3 列书格放不下大号缓存 chip：改成封面角上的小状态图标。
+    final _CacheBadge badge;
     if (downloading) {
-      status = AppChip(
-        pending ? 'webdav.downloading'.tr() : '${'webdav.cached_count'.tr()} $cachedCount',
-        color: AppUi.warning(context),
-        icon: Icons.downloading_rounded,
-      );
+      badge = _CacheBadge.downloading;
     } else if (cachedCount > 0) {
-      status = AppChip(
-        _cacheComplete.contains(book.path)
-            ? 'webdav.cache_done'.tr()
-            : '${'webdav.cached_count'.tr()} $cachedCount',
-        color: AppUi.success(context),
-      );
+      badge = _cacheComplete.contains(book.path) ? _CacheBadge.complete : _CacheBadge.partial;
     } else {
-      status = null;
+      badge = _CacheBadge.none;
     }
 
     // 作者/演播：参考书行的灰色副标题。来源（目录名）由 status 行进阶层级表达。
@@ -1233,14 +1251,14 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     }
     final fraction = progress == null ? null : (progress.isFinished ? 1.0 : progress.fraction);
 
-    final playingBook = WebDavPlayback.nowPlaying()?.bookPath == book.path &&
+    final playingBook = _isCurrentBook(book.path) &&
         player.playing &&
         player.processingState != ProcessingState.completed;
-    return _BookTile(
+    return _BookGridTile(
       title: _titleOf(book),
       subtitle: subtitle,
       statusLine: statusLine,
-      status: status,
+      badge: badge,
       favorite: _favorites.contains(book.path),
       playing: playingBook,
       cover: BookCover(
@@ -1254,14 +1272,6 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
       ),
       onTap: () => _openBook(book),
       onLongPress: () => _showBookActions(book),
-      onPlay: () {
-        if (playingBook) {
-          WebDavPlayback.noteUserPause();
-          unawaited(PlayerUtils.pause());
-        } else {
-          unawaited(_continueBook(book.path, _titleOf(book)));
-        }
-      },
     );
   }
 
@@ -1295,7 +1305,7 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
     if (bookPath == null || bookPath.isEmpty) return const SizedBox.shrink();
     final progress = _lastProgress;
     if (progress == null || progress.isFinished) return const SizedBox.shrink();
-    final sleepStop = WebDavPlayback.sleepStopOf(bookPath);
+    final sleepStop = WebDavPlayback.sleepStopOf(_identityOf(bookPath));
     if (sleepStop == null) return const SizedBox.shrink();
     final stoppedAt = sleepStop.stoppedTime;
     final now = DateTime.now();
@@ -1388,18 +1398,22 @@ class _WebDavLibraryPageState extends State<WebDavLibraryPage> {
   }
 }
 
-/// 书架/搜索结果里的一个书行（参考列表书架）：3:4 封面 + 书名/作者/状态 + 圆形播放键。
-class _BookTile extends StatelessWidget {
-  const _BookTile({
+/// 书格角上的缓存状态（3 列放不下大号 chip）。
+enum _CacheBadge { none, downloading, partial, complete }
+
+/// 书架/搜索结果里的一个 3 列书格：3:4 封面 + 书名 + 作者/状态，没有播放按钮。
+///
+/// 点书格进详情，长按弹出统一操作面板；置顶星标、播放中跳条、缓存角标都叠在封面上。
+class _BookGridTile extends StatelessWidget {
+  const _BookGridTile({
     required this.title,
     required this.subtitle,
     required this.statusLine,
-    required this.status,
+    required this.badge,
     required this.playing,
     required this.cover,
     required this.onTap,
     required this.onLongPress,
-    required this.onPlay,
     this.favorite = false,
   });
 
@@ -1408,12 +1422,11 @@ class _BookTile extends StatelessWidget {
 
   /// 珊瑚色状态行：集数/进度/未收听。
   final String statusLine;
-  final Widget? status;
+  final _CacheBadge badge;
   final bool playing;
   final Widget cover;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
-  final VoidCallback onPlay;
 
   /// 已置顶：封面上加个星标。
   final bool favorite;
@@ -1421,127 +1434,107 @@ class _BookTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final primary = Theme.of(context).colorScheme.primary;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: GestureDetector(
-        onTap: onTap,
-        onLongPress: onLongPress,
-        behavior: HitTestBehavior.opaque,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            SizedBox(
-              // 3:4 竖版封面：约 62×82，圆角 10。
-              width: 62,
-              child: AspectRatio(
-                aspectRatio: 3 / 4,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(AppUi.rowCoverRadius),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      cover,
-                      if (favorite)
-                        Positioned(
-                          top: 4,
-                          left: 4,
-                          child: Container(
-                            padding: const EdgeInsets.all(2),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.35),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Icon(Icons.star_rounded, size: 12, color: AppUi.star(context)),
-                          ),
-                        ),
-                      if (playing)
-                        Positioned(
-                          top: 4,
-                          right: 4,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: Colors.black.withValues(alpha: 0.45),
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: const PlayingIndicator(playing: true, color: Colors.white),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
+    final radius = BorderRadius.circular(AppUi.rowCoverRadius);
+
+    final Widget? badgeIcon = switch (badge) {
+      _CacheBadge.none => null,
+      _CacheBadge.downloading => Icon(Icons.downloading_rounded, size: 12, color: AppUi.warning(context)),
+      _CacheBadge.partial => Icon(Icons.cloud_queue_rounded, size: 12, color: AppUi.warning(context)),
+      _CacheBadge.complete => Icon(Icons.cloud_done_rounded, size: 12, color: AppUi.success(context)),
+    };
+
+    return GestureDetector(
+      onTap: onTap,
+      onLongPress: onLongPress,
+      behavior: HitTestBehavior.opaque,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 3:4 竖版封面：宽度由 3 列网格决定，高度随之。
+          AspectRatio(
+            aspectRatio: 3 / 4,
+            child: ClipRRect(
+              borderRadius: radius,
+              child: Stack(
+                fit: StackFit.expand,
                 children: [
-                  Text(
-                    title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 17,
-                      height: 1.22,
-                      fontWeight: FontWeight.w600,
-                      color: AppUi.textPrimary(context),
+                  cover,
+                  if (favorite)
+                    Positioned(
+                      top: 4,
+                      left: 4,
+                      child: Container(
+                        padding: const EdgeInsets.all(2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.35),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Icon(Icons.star_rounded, size: 12, color: AppUi.star(context)),
+                      ),
                     ),
-                  ),
-                  if (subtitle.isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 13, color: AppUi.textSecondary(context)),
+                  if (playing)
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.45),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: const PlayingIndicator(playing: true, color: Colors.white),
+                      ),
                     ),
-                  ],
-                  const SizedBox(height: 5),
-                  Text(
-                    statusLine,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: AppUi.statusSize,
-                      fontWeight: FontWeight.w500,
-                      color: primary,
+                  if (badgeIcon != null)
+                    Positioned(
+                      left: 4,
+                      bottom: 4,
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.45),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: badgeIcon,
+                      ),
                     ),
-                  ),
-                  if (status != null) ...[
-                    const SizedBox(height: 5),
-                    status!,
-                  ],
                 ],
               ),
             ),
-            const SizedBox(width: 8),
-            // 视觉 44pt 圆钮：命中区与视觉尺寸一致，避免只有中间 40pt 可点。
-            SizedBox(
-              key: ValueKey<String>('book_play_$title'),
-              width: 44,
-              height: 44,
-              child: Material(
-                color: primary,
-                shape: const CircleBorder(),
-                child: InkWell(
-                  customBorder: const CircleBorder(),
-                  onTap: onPlay,
-                  child: SizedBox(
-                    width: 44,
-                    height: 44,
-                    child: Icon(
-                      playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                      color: Colors.white,
-                      size: 24,
-                    ),
-                  ),
-                ),
-              ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 15,
+              height: 1.22,
+              fontWeight: FontWeight.w600,
+              color: AppUi.textPrimary(context),
+            ),
+          ),
+          if (subtitle.isNotEmpty) ...[
+            const SizedBox(height: 2),
+            Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
             ),
           ],
-        ),
+          const SizedBox(height: 2),
+          Text(
+            statusLine,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: primary,
+            ),
+          ),
+        ],
       ),
     );
   }

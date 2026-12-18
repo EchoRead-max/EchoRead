@@ -47,6 +47,17 @@ class WebDavBookDetailPage extends StatefulWidget {
   final String bookPath;
   final String bookName;
 
+  /// 整本缓存被禁止的原因（i18n key）；null 表示可以提交。
+  ///
+  /// 离线兜底列表/截断列表都不是权威完整目录：在它们上面提交整本缓存会把
+  /// 缺角清单写成整本。UI 和下载层双重守卫。
+  @visibleForTesting
+  static String? cacheWholeBookBlocked({required bool offline, required bool truncated}) {
+    if (offline) return 'webdav.cache_needs_online';
+    if (truncated) return 'webdav.folders_truncated';
+    return null;
+  }
+
   @override
   State<WebDavBookDetailPage> createState() => _WebDavBookDetailPageState();
 }
@@ -54,6 +65,12 @@ class WebDavBookDetailPage extends StatefulWidget {
 class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   /// 这份配置对应的书库隔离键：缓存读写都按它定位，双服务器同路径互不串扰。
   String get _scopeKey => WebDavApi(widget.config).scopeKey;
+
+  /// 这本书的完整身份：书库 + 路径。所有「这是不是当前播放的书」都必须用它。
+  BookIdentity get _identity => BookIdentity(scopeKey: _scopeKey, bookPath: widget.bookPath);
+
+  bool _isSameIdentity(BookIdentity other, {String? currentScopeKey}) =>
+      other.matches(_identity, currentScopeKey: currentScopeKey ?? _scopeKey);
 
   /// 整本书的播放列表（多文件夹的书已经按顺序连起来）。
   List<WebDavEntry> _audioFiles = const [];
@@ -104,8 +121,14 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       _syncPlayingIndex();
     });
     _positionSub = eventBus.on<PlayPositionEvent>().listen((event) {
-      if (event.playItemLibraryID != WebDavPlayback.sourceType || event.playItemID != widget.bookPath) return;
+      if (event.playItemLibraryID != WebDavPlayback.sourceType) return;
       final extras = event.mediaItem?.extras;
+      final eventScope = extras?['webdavScopeKey'] as String? ?? '';
+      final eventIdentity = BookIdentity(
+        scopeKey: eventScope,
+        bookPath: event.playItemID ?? extras?['webdavBookPath'] as String? ?? '',
+      );
+      if (!_isSameIdentity(eventIdentity)) return;
       _playingKey.value =
           extras?['webdavFilePath'] as String? ?? extras?['webdavFileName'] as String? ?? '';
       _playingTime.value =
@@ -118,7 +141,9 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       }
     });
     _cacheSub = eventBus.on<WebDavCacheEvent>().listen((event) {
+      // 缓存事件带 scope：另一台服务器同路径书的下载进度不能点亮这本书。
       if (event.bookPath != widget.bookPath) return;
+      if (event.scopeKey.isNotEmpty && event.scopeKey != _scopeKey) return;
       if (event.finished) {
         _downloading.value = WebDavCacheManager.isDownloading(widget.bookPath, scopeKey: _scopeKey);
         unawaited(_refreshCacheCount());
@@ -146,7 +171,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     super.dispose();
   }
 
-  bool get _isThisBookLoaded => WebDavPlayback.nowPlaying()?.bookPath == widget.bookPath;
+  bool get _isThisBookLoaded => WebDavPlayback.isPlaying(_identity);
 
   /// 用户给这本书设的标签（书架长按「设标签」写入）。每次 build 现读：
   /// 标签只能从书架侧改，进详情页时一定是最新的。
@@ -154,7 +179,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
 
   void _syncPlayingIndex() {
     final now = WebDavPlayback.nowPlaying();
-    _playingKey.value = now == null || now.bookPath != widget.bookPath ? '' : now.filePath;
+    _playingKey.value =
+        now == null || !_isSameIdentity(now.identity) ? '' : now.filePath;
   }
 
   void _reloadProgress() {
@@ -262,11 +288,17 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     // 出错后的队列是空的（空闲态），seek 不起作用，要走下面重新载入。
     if (fromIndex != null &&
         now != null &&
-        now.bookPath == widget.bookPath &&
+        _isSameIdentity(now.identity) &&
         now.fileCount == files.length &&
         player.processingState != ProcessingState.idle) {
-      await WebDavPlayback.seekTo(index);
-      await PlayerUtils.play();
+      // seekTo 在队列失效时会内部重载：失败不能静默，否则用户点了某一集
+      // 既没跳过去也没提示。
+      final seeked = await WebDavPlayback.seekTo(index);
+      if (!seeked) {
+        if (mounted) ToastUtils.showError(context, 'webdav.play_failed'.tr());
+        return false;
+      }
+      PlayerUtils.startPlayback();
       _syncPlayingIndex();
       return true;
     }
@@ -324,7 +356,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
         // 播放器停在末尾（completed）时 play() 也是空操作，同样走重新开始。
         started = await _play(fromStart: true);
       } else {
-        unawaited(PlayerUtils.play());
+        PlayerUtils.startPlayback();
         started = true;
       }
     } else {
@@ -365,7 +397,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     if (confirmed != true || !mounted) return;
     // 走播放器端的重置：书正在播时把播放器拉回第 1 集 0 秒，只删存储的话
     // 进度流几秒内就会把进度「写回来」；没在播时退化为仅清存储。
-    await WebDavPlayback.resetProgress(widget.bookPath);
+    await WebDavPlayback.resetProgress(widget.bookPath, scopeKey: _scopeKey);
     if (!mounted) return;
     _reloadProgress();
     ToastUtils.showSuccess(context, 'webdav.reset_progress_done'.tr());
@@ -396,10 +428,11 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   Future<void> _cacheWholeBook({int? limit}) async {
     final files = _audioFiles;
     if (files.isEmpty) return;
-    // 目录太深/太多时列表不完整：缺的章节会被当成「全部缓存完了」。让用户去
-    // 文件夹视图里按文件夹缓存，那里每一层都是完整的。
-    if (_truncated) {
-      ToastUtils.showError(context, 'webdav.folders_truncated'.tr());
+    // 离线兜底列表只是已缓存的那几集，不知道整本还有多少；截断列表同样缺角。
+    // 都不能在它们上面提交「整本缓存」任务，要求先联网取完整目录。
+    final blocked = WebDavBookDetailPage.cacheWholeBookBlocked(offline: _offline, truncated: _truncated);
+    if (blocked != null) {
+      ToastUtils.showError(context, blocked.tr());
       return;
     }
     final startIndex = WebDavPlayback.cacheStartIndex(widget.config, widget.bookPath, files);
@@ -414,6 +447,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       manual: true,
       priorityStartIndex: startIndex,
       limit: limit,
+      // 走到这里说明列表是联网取到的完整目录。
+      authoritativeList: true,
     );
     _downloading.value = true;
     if (!mounted) return;
@@ -446,7 +481,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       confirmColor: AppUi.danger(context),
     );
     if (confirmed != true || !mounted) return;
-    if (WebDavPlayback.nowPlaying()?.bookPath == widget.bookPath) {
+    if (WebDavPlayback.isPlaying(_identity)) {
       await _showPlayingBookWarning();
       if (!mounted) return;
     }
@@ -685,6 +720,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                           child: BookCover(
                             bookPath: widget.bookPath,
                             config: widget.config,
+                            scopeKey: _scopeKey,
                             metaCoverUrl: meta?.coverUrl ?? '',
                             label: _displayTitle,
                             radius: 16,

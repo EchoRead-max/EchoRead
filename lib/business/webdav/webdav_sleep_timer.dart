@@ -36,6 +36,11 @@ class WebDavSleepTimer {
   /// 定时开始时播到哪儿了（只记 WebDAV 的书）。停下时据此写 [WebDavSleepStop]。
   static WebDavPlayPoint? _startPoint;
 
+  /// 最近一次确认的播放点快照（1 秒节拍刷新）。章节切换时它还停在上一集——
+  /// 切集触发的暂停要用它记录「上一集停在哪」，不能用已经跳到新一集的实时点。
+  static WebDavPlayPoint? _snapshot;
+  static int _snapshotIndex = -1;
+
   /// 剩余时间（倒计时模式）；null 表示未激活或"章节结束"模式。
   static final ValueNotifier<Duration?> remaining = ValueNotifier<Duration?>(null);
 
@@ -57,11 +62,24 @@ class WebDavSleepTimer {
         _armedStartIndex = index;
         return;
       }
-      // 章节切换（含手动切下一章）→ 暂停并解除
-      if (_armedStartIndex >= 0 && index != _armedStartIndex) {
-        unawaited(_firePause('chapter_end'));
+      if (index == _armedStartIndex) {
+        // 还在同一集：刷新快照（章节结束暂停要用「上一集」的最后位置）。
+        _refreshSnapshot();
+        return;
       }
+      // 章节切换（含手动切下一章）→ 暂停并解除。停止点用切换前的快照。
+      unawaited(_firePause('chapter_end'));
     });
+  }
+
+  /// 刷新播放点快照。已经切集后不再覆盖（保留上一集的最后位置给停止记录）。
+  static void _refreshSnapshot() {
+    final idx = _player?.currentIndex;
+    if (idx != null && _snapshotIndex >= 0 && idx != _snapshotIndex) return;
+    final p = WebDavPlayback.currentPoint();
+    if (p == null || p.filePath.isEmpty) return;
+    _snapshot = p;
+    if (idx != null) _snapshotIndex = idx;
   }
 
   /// 倒计时模式。
@@ -69,6 +87,7 @@ class WebDavSleepTimer {
     cancel();
     _endTime = DateTime.now().add(duration);
     _startPoint = WebDavPlayback.currentPoint();
+    _refreshSnapshot();
     _tick();
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
   }
@@ -78,6 +97,7 @@ class WebDavSleepTimer {
     cancel();
     _stopAtChapterEnd = true;
     _startPoint = WebDavPlayback.currentPoint();
+    _refreshSnapshot();
     final idx = _player?.currentIndex;
     // -2 表示尚未武装（激活时队列无当前位置，等首个 index 到来再定基准）
     _armedStartIndex = idx ?? -2;
@@ -93,6 +113,8 @@ class WebDavSleepTimer {
     remaining.value = null;
     chapterEndArmed.value = false;
     _startPoint = null;
+    _snapshot = null;
+    _snapshotIndex = -1;
     _restoreVolume();
   }
 
@@ -101,11 +123,13 @@ class WebDavSleepTimer {
 
   static void noteStart(WebDavPlayPoint point) {
     if (isActive) _startPoint = point;
+    _refreshSnapshot();
   }
 
   static void _tick() {
     final end = _endTime;
     if (end == null) return;
+    _refreshSnapshot();
     final left = end.difference(DateTime.now());
     if (left <= Duration.zero) {
       // 先停表再触发，避免等待暂停完成期间下一跳又进来重复触发。
@@ -137,36 +161,59 @@ class WebDavSleepTimer {
 
   /// 定时到了：等真正暂停住、记准停止位置，再恢复音量收尾。
   /// 顺序必须「先暂停（静音态）、后恢复音量」，反了会在原音量上出一声。
+  /// 暂停结果用 [PlayerUtils.pauseWithResult] 确认：**成功才写停止记录**——
+  /// 暂停失败时写入的位置是不对的，会让第二天的「回到定时开始的地方」废掉。
+  /// 失败时保持定时武装（timer 模式下一秒重试；章节结束模式等下次切集），
+  /// 用户手动取消时音量照常恢复。
   static Future<void> _firePause(String reason) async {
     if (_firing) return;
     _firing = true;
     try {
       LogUtils.log('WEBDAV', 'sleep timer fired ($reason)');
+      var paused = false;
       try {
-        await PlayerUtils.pause();
+        paused = await PlayerUtils.pauseWithResult();
       } catch (e) {
         LogUtils.log('WEBDAV', 'sleep pause failed: $e');
       }
-      _recordStop(reason);
-      cancel();
+      if (paused) {
+        _recordStop(reason);
+        cancel();
+      } else {
+        LogUtils.log('WEBDAV', 'sleep pause not confirmed: keep armed, no stop record');
+        if (reason == 'timer') {
+          _ticker?.cancel();
+          _ticker = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+        }
+      }
     } finally {
       _firing = false;
     }
   }
 
   /// 记下停在哪儿、从哪儿开始的。只有定时期间确实在听 WebDAV 的书才记。
+  /// 停止点优先用快照：章节结束模式在切集瞬间触发，实时点已经是新一集的
+  /// 位置，必须用切换前那一集的最后位置（快照）才算「停在哪」。
   static void _recordStop(String reason) {
-    final stop = WebDavPlayback.currentPoint();
+    final stop = _snapshot ?? WebDavPlayback.currentPoint();
     if (stop == null || stop.filePath.isEmpty) return;
-    var start = _startPoint;
-    // 开始时没在播这本书（比如中途换了书）：那「定时开始的地方」就以这本书里
-    // 能找到的最早位置为准，记成和停止点一样。
-    if (start == null || start.bookPath != stop.bookPath) start = stop;
+    final start = _startPoint;
+    // 开始时没在播这本书（比如中途换了书/换了服务器）：那「定时开始的地方」
+    // 就以这本书里能找到的最早位置为准，记成和停止点一样。
+    final startIdentity = start == null
+        ? null
+        : BookIdentity(scopeKey: start.scopeKey, bookPath: start.bookPath);
+    final stopIdentity = BookIdentity(scopeKey: stop.scopeKey, bookPath: stop.bookPath);
+    final effectiveStart = (startIdentity == null ||
+            !stopIdentity.matches(startIdentity, currentScopeKey: stop.scopeKey))
+        ? stop
+        : start!;
     WebDavStore.saveSleepStop(WebDavSleepStop(
       bookPath: stop.bookPath,
       bookName: stop.bookName,
-      startFilePath: start.filePath,
-      startPosition: start.position,
+      scopeKey: stop.scopeKey,
+      startFilePath: effectiveStart.filePath,
+      startPosition: effectiveStart.position,
       stopFilePath: stop.filePath,
       stopPosition: stop.position,
       mode: reason == 'chapter_end' ? 'chapter' : 'timer',

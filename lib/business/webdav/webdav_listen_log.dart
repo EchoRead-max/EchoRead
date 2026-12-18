@@ -118,6 +118,9 @@ class WebDavListenLog {
   static void _syncScope() {
     final scope = WebDavStore.currentScopeKey;
     if (scope == _scope) return;
+    // 配置已经换成另一个书库，但上一段还在计时：先把它结算进**旧书库**再
+    // 清空缓存。否则换服务器后的第一次心跳会把旧书库的时长记到新书库上。
+    if (_seg != null || _segStart != null) _settleForScope(_scope);
     _scope = scope;
     _history = null;
     _days = null;
@@ -172,7 +175,7 @@ class WebDavListenLog {
   // ------------------------------------------------------------ 计时
 
   static DateTime? _segStart;
-  static ({String bookPath, String bookName, String filePath, String title})? _seg;
+  static ({String scopeKey, String bookPath, String bookName, String filePath, String title})? _seg;
   static Timer? _timer;
 
   /// 不足一秒的零头攒着，下次一起算，免得每次结算都丢半秒。
@@ -186,17 +189,23 @@ class WebDavListenLog {
   static void onPlayerState(bool playing, MediaItem? item) {
     final extras = item?.extras;
     final bookPath = extras?['webdavBookPath'];
+    final scopeKey = extras?['webdavScopeKey'] as String? ?? '';
     if (playing && extras != null && extras['sourceType'] == sourceType && bookPath is String && bookPath.isNotEmpty) {
       final filePath = (extras['webdavFilePath'] as String?)?.isNotEmpty == true
           ? extras['webdavFilePath'] as String
           : (extras['webdavFileName'] as String? ?? '');
       final seg = _seg;
-      if (seg == null || seg.bookPath != bookPath || seg.filePath != filePath) {
-        // 上一段结算掉，再开新的一段。
+      // 书库 + 书 + 集：两台服务器同路径同集数也是不同的段，不能合并/互相结算。
+      if (seg == null || seg.scopeKey != scopeKey || seg.bookPath != bookPath || seg.filePath != filePath) {
+        // 上一段结算掉，再开新的一段。配置可能刚换过书库：先结算旧段，再把
+        // 内存缓存切到新书库，最后才写入新段——顺序反了会把新段的 0 秒
+        // 记进旧书库、并且丢掉新段。
         _settle();
+        _syncScope();
         final at = now();
         _segStart = at;
         _seg = (
+          scopeKey: scopeKey,
           bookPath: bookPath,
           bookName: extras['webdavBookName'] as String? ?? '',
           filePath: filePath,
@@ -240,7 +249,13 @@ class WebDavListenLog {
   }
 
   /// 结算并结束当前这段。
-  static void _settle() {
+  static void _settle() => _settleForScope(_scope);
+
+  /// 把当前这段结算到 [scope] 对应的书库里（数据、落盘都用这个 scope）。
+  ///
+  /// 换服务器时 currentScopeKey 已经是新书库，不能再用默认读写；旧段必须显式
+  /// 记到旧书库，否则会污染新书库的统计。
+  static void _settleForScope(String scope) {
     final seg = _seg;
     final start = _segStart;
     _seg = null;
@@ -249,7 +264,7 @@ class WebDavListenLog {
     _timer = null;
     if (seg == null || start == null) return;
     final end = now();
-    if (end.isAfter(start)) _addElapsed(start, end, seg.bookPath, seg.bookName, forcePersist: true);
+    if (end.isAfter(start)) _addElapsed(start, end, seg.bookPath, seg.bookName, forcePersist: true, scope: scope);
   }
 
   static void _ensureTimer() {
@@ -265,7 +280,17 @@ class WebDavListenLog {
   }
 
   /// 把 [from] 到 [to] 这段时间记到对应的日期上；跨了午夜就按午夜分开，各记各的。
-  static void _addElapsed(DateTime from, DateTime to, String bookPath, String bookName, {bool forcePersist = false}) {
+  ///
+  /// [scope] 不传时用当前正在统计的书库；换服务器结算旧段时显式传旧 scope。
+  static void _addElapsed(
+    DateTime from,
+    DateTime to,
+    String bookPath,
+    String bookName, {
+    bool forcePersist = false,
+    String? scope,
+  }) {
+    final targetScope = scope ?? _scope;
     final total = to.difference(from).inMicroseconds / 1e6 + _carry;
     final whole = total.floor();
     if (whole <= 0) {
@@ -275,30 +300,33 @@ class WebDavListenLog {
     _carry = total - whole;
     final sameDay = from.year == to.year && from.month == to.month && from.day == to.day;
     if (sameDay) {
-      _addSeconds(dayKey(from), bookPath, bookName, whole);
+      _addSeconds(dayKey(from), bookPath, bookName, whole, scope: targetScope);
     } else {
       // 跨天的那一段通常只有几十秒，按比例分到前后两天。
       final midnight = DateTime(from.year, from.month, from.day + 1);
       final firstPart = whole * midnight.difference(from).inMicroseconds / to.difference(from).inMicroseconds;
       final first = firstPart.round().clamp(0, whole);
-      if (first > 0) _addSeconds(dayKey(from), bookPath, bookName, first);
-      if (whole - first > 0) _addSeconds(dayKey(to), bookPath, bookName, whole - first);
+      if (first > 0) _addSeconds(dayKey(from), bookPath, bookName, first, scope: targetScope);
+      if (whole - first > 0) _addSeconds(dayKey(to), bookPath, bookName, whole - first, scope: targetScope);
     }
-    _persistListen(force: forcePersist);
-    _bump();
+    _persistListen(force: forcePersist, scope: targetScope);
+    if (targetScope == _scope) _bump();
   }
 
-  static void _addSeconds(String day, String bookPath, String bookName, int seconds) {
-    final days = _loadDays();
+  static void _addSeconds(String day, String bookPath, String bookName, int seconds, {String? scope}) {
+    final targetScope = scope ?? _scope;
+    final days = _loadDaysFor(targetScope);
     final entry = days[day] ?? ListenDay(total: 0, books: {});
     final books = Map<String, int>.from(entry.books)..[bookPath] = (entry.books[bookPath] ?? 0) + seconds;
     days[day] = ListenDay(total: entry.total + seconds, books: books);
-    final allBooks = _loadBooks();
+    _storeDaysFor(targetScope, days);
+    final allBooks = _loadBooksFor(targetScope);
     final previous = allBooks[bookPath];
     allBooks[bookPath] = ListenBook(
       name: bookName.isNotEmpty ? bookName : previous?.name ?? '',
       seconds: (previous?.seconds ?? 0) + seconds,
     );
+    _storeBooksFor(targetScope, allBooks);
   }
 
   // ------------------------------------------------------------ 查询
@@ -451,81 +479,113 @@ class WebDavListenLog {
     _syncScope();
     final cached = _days;
     if (cached != null) return cached;
-    final map = <String, ListenDay>{};
-    final raw = WebDavStore.readScopedRecord(_keyDays);
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          decoded.forEach((key, value) {
-            if (key is! String || value is! Map) return;
-            // 日期键必须是规范日期：统计页会直接 DateTime.parse，坏键会让整页崩。
-            // DateTime.parse 会把 2026-13-40 这种越界值规范化，所以再比一次回写结果。
-            final parsed = DateTime.tryParse(key);
-            if (parsed == null || dayKey(parsed) != key) return;
-            final books = <String, int>{};
-            final rawBooks = value['b'];
-            if (rawBooks is Map) {
-              rawBooks.forEach((bookPath, seconds) {
-                if (bookPath is String && seconds is num) books[bookPath] = seconds.toInt();
-              });
-            }
-            final total = value['t'];
-            map[key] = ListenDay(total: total is num ? total.toInt() : 0, books: books);
-          });
-        }
-      } catch (e) {
-        LogUtils.loge('WEBDAV', 'listen days json broken: $e');
-      }
-    }
-    return _days = map;
+    return _days = _parseDays(WebDavStore.readScopedRecord(_keyDays));
   }
 
   static Map<String, ListenBook> _loadBooks() {
     _syncScope();
     final cached = _books;
     if (cached != null) return cached;
-    final map = <String, ListenBook>{};
-    final raw = WebDavStore.readScopedRecord(_keyBooks);
-    if (raw != null && raw.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(raw);
-        if (decoded is Map) {
-          decoded.forEach((bookPath, value) {
-            if (bookPath is! String || value is! Map) return;
-            final seconds = value['s'];
-            map[bookPath] = ListenBook(
-              name: (value['n'] ?? '').toString(),
-              seconds: seconds is num ? seconds.toInt() : 0,
-            );
-          });
-        }
-      } catch (e) {
-        LogUtils.loge('WEBDAV', 'listen books json broken: $e');
-      }
-    }
-    return _books = map;
+    return _books = _parseBooks(WebDavStore.readScopedRecord(_keyBooks));
   }
 
-  static void _persistListen({bool force = false}) {
+  /// 按指定书库读书时长：当前书库用内存缓存，结算旧书库时直接读旧 scope 的键。
+  static Map<String, ListenDay> _loadDaysFor(String scope) {
+    if (scope == _scope && _days != null) return _days!;
+    return _parseDays(WebDavStore.readScopedRecordAt(_keyDays, scope));
+  }
+
+  static Map<String, ListenBook> _loadBooksFor(String scope) {
+    if (scope == _scope && _books != null) return _books!;
+    return _parseBooks(WebDavStore.readScopedRecordAt(_keyBooks, scope));
+  }
+
+  static void _storeDaysFor(String scope, Map<String, ListenDay> days) {
+    if (scope == _scope) _days = days;
+    final json = jsonEncode({
+      for (final e in days.entries)
+        e.key: {'t': e.value.total, 'b': e.value.books},
+    });
+    if (scope == _scope && scope == WebDavStore.currentScopeKey) {
+      WebDavStore.writeScopedRecord(_keyDays, json);
+    } else {
+      WebDavStore.writeScopedRecordAt(_keyDays, json, scope);
+    }
+  }
+
+  static void _storeBooksFor(String scope, Map<String, ListenBook> books) {
+    if (scope == _scope) _books = books;
+    final json = jsonEncode({
+      for (final e in books.entries) e.key: {'n': e.value.name, 's': e.value.seconds},
+    });
+    if (scope == _scope && scope == WebDavStore.currentScopeKey) {
+      WebDavStore.writeScopedRecord(_keyBooks, json);
+    } else {
+      WebDavStore.writeScopedRecordAt(_keyBooks, json, scope);
+    }
+  }
+
+  static Map<String, ListenDay> _parseDays(String? raw) {
+    final map = <String, ListenDay>{};
+    if (raw == null || raw.isEmpty) return map;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        decoded.forEach((key, value) {
+          if (key is! String || value is! Map) return;
+          // 日期键必须是规范日期：统计页会直接 DateTime.parse，坏键会让整页崩。
+          // DateTime.parse 会把 2026-13-40 这种越界值规范化，所以再比一次回写结果。
+          final parsed = DateTime.tryParse(key);
+          if (parsed == null || dayKey(parsed) != key) return;
+          final books = <String, int>{};
+          final rawBooks = value['b'];
+          if (rawBooks is Map) {
+            rawBooks.forEach((bookPath, seconds) {
+              if (bookPath is String && seconds is num) books[bookPath] = seconds.toInt();
+            });
+          }
+          final total = value['t'];
+          map[key] = ListenDay(total: total is num ? total.toInt() : 0, books: books);
+        });
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'listen days json broken: $e');
+    }
+    return map;
+  }
+
+  static Map<String, ListenBook> _parseBooks(String? raw) {
+    final map = <String, ListenBook>{};
+    if (raw == null || raw.isEmpty) return map;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        decoded.forEach((bookPath, value) {
+          if (bookPath is! String || value is! Map) return;
+          final seconds = value['s'];
+          map[bookPath] = ListenBook(
+            name: (value['n'] ?? '').toString(),
+            seconds: seconds is num ? seconds.toInt() : 0,
+          );
+        });
+      }
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'listen books json broken: $e');
+    }
+    return map;
+  }
+
+  static void _persistListen({bool force = false, String? scope}) {
+    final targetScope = scope ?? _scope;
     final nowTime = now();
-    if (!force && nowTime.difference(_lastPersistAt) < const Duration(minutes: 5)) {
+    if (targetScope == _scope &&
+        !force &&
+        nowTime.difference(_lastPersistAt) < const Duration(minutes: 5)) {
       return;
     }
-    _lastPersistAt = nowTime;
-    WebDavStore.writeScopedRecord(
-      _keyDays,
-      jsonEncode({
-        for (final e in _loadDays().entries)
-          e.key: {'t': e.value.total, 'b': e.value.books},
-      }),
-    );
-    WebDavStore.writeScopedRecord(
-      _keyBooks,
-      jsonEncode({
-        for (final e in _loadBooks().entries) e.key: {'n': e.value.name, 's': e.value.seconds},
-      }),
-    );
+    if (targetScope == _scope) _lastPersistAt = nowTime;
+    _storeDaysFor(targetScope, _loadDaysFor(targetScope));
+    _storeBooksFor(targetScope, _loadBooksFor(targetScope));
   }
 
   static void _bump() => revision.value++;

@@ -29,14 +29,140 @@ class WebDavCacheEvent {
   /// 这个任务里下不下来、被跳过的文件个数（服务器上没了、没权限）。
   final int failed;
 
+  /// 任务所属书库（服务器/根路径/账号）。两台服务器同路径的书不能互相
+  /// 点亮缓存进度；旧调用方不传时为空。
+  final String scopeKey;
+
   const WebDavCacheEvent({
     required this.bookPath,
     required this.done,
     required this.total,
     required this.finished,
     this.failed = 0,
+    this.scopeKey = '',
   });
 }
+
+/// 缓存完整性判定结果的原因。
+enum CacheCompletenessReason {
+  complete,
+
+  /// 期望路径集合为空：无法证明整本缓存。
+  emptyExpected,
+
+  /// 旧版清单没有总数，或总数未知。
+  missingTotal,
+
+  /// 期望数量与总数不一致（如 expected=10/total=100）。
+  countMismatch,
+
+  /// 期望集合里有重复路径。
+  duplicatePaths,
+
+  /// 有期望路径在本地不存在。
+  missingFiles,
+
+  /// 有文件是 0 字节（旧 bug/磁盘异常留下的空文件）。
+  emptyFiles,
+}
+
+/// 缓存完整性判定：Manifest、启动恢复、缓存列表、详情页共用同一套规则。
+class CacheCompleteness {
+  const CacheCompleteness({
+    required this.complete,
+    required this.reason,
+    required this.expectedPaths,
+    required this.total,
+  });
+
+  final bool complete;
+  final CacheCompletenessReason reason;
+
+  /// 去重后的期望路径。
+  final List<String> expectedPaths;
+  final int? total;
+}
+
+/// 纯函数：expected 非空、无重复、数量 == total、所有路径存在且非零长度才算完整。
+///
+/// [present] 是「实际存在的文件 → 字节数」；0 字节按不存在处理。
+CacheCompleteness evaluateCacheCompleteness(
+  List<String> expected,
+  int? total,
+  Map<String, int> present,
+) {
+  final paths = <String>[];
+  var duplicates = false;
+  final seen = <String>{};
+  for (final path in expected) {
+    if (path.isEmpty) continue;
+    if (!seen.add(path)) duplicates = true;
+    paths.add(path);
+  }
+  if (paths.isEmpty) {
+    return CacheCompleteness(
+      complete: false,
+      reason: CacheCompletenessReason.emptyExpected,
+      expectedPaths: const <String>[],
+      total: total,
+    );
+  }
+  if (duplicates) {
+    return CacheCompleteness(
+      complete: false,
+      reason: CacheCompletenessReason.duplicatePaths,
+      expectedPaths: seen.toList(),
+      total: total,
+    );
+  }
+  if (total == null) {
+    return CacheCompleteness(
+      complete: false,
+      reason: CacheCompletenessReason.missingTotal,
+      expectedPaths: seen.toList(),
+      total: total,
+    );
+  }
+  if (seen.length != total) {
+    return CacheCompleteness(
+      complete: false,
+      reason: CacheCompletenessReason.countMismatch,
+      expectedPaths: seen.toList(),
+      total: total,
+    );
+  }
+  for (final path in seen) {
+    final size = present[path];
+    if (size == null) {
+      return CacheCompleteness(
+        complete: false,
+        reason: CacheCompletenessReason.missingFiles,
+        expectedPaths: seen.toList(),
+        total: total,
+      );
+    }
+    if (size <= 0) {
+      return CacheCompleteness(
+        complete: false,
+        reason: CacheCompletenessReason.emptyFiles,
+        expectedPaths: seen.toList(),
+        total: total,
+      );
+    }
+  }
+  return CacheCompleteness(
+    complete: true,
+    reason: CacheCompletenessReason.complete,
+    expectedPaths: seen.toList(),
+    total: total,
+  );
+}
+
+/// 缓存文件版本状态：只有 [valid] 能证明还是服务器上那份；[unknown] 在线不算有效。
+enum CacheFileVersionState { valid, stale, unknown, invalid }
+
+/// 断点残片与当前服务器版本的匹配状态。
+enum PartVersionState { match, restart, unknown }
 
 /// 一本书的缓存情况。
 class WebDavCacheSummary {
@@ -153,6 +279,7 @@ class _DownloadJob {
     required List<WebDavEntry> files,
     required this.manual,
     required this.priorityStartIndex,
+    this.authoritative = true,
   }) : files = List<WebDavEntry>.unmodifiable(files);
 
   WebDavConfig config;
@@ -170,6 +297,9 @@ class _DownloadJob {
 
   /// 用户在界面上点的（不受「自动缓存」「仅 Wi-Fi」限制）。
   bool manual;
+
+  /// 清单是不是权威的（完整目录）。离线子集/截断列表不能写成完整 expected/total。
+  bool authoritative;
 
   /// 这个下标之后的文件先下：听完当前这集时下一集大概率已经就绪。
   int priorityStartIndex;
@@ -478,7 +608,7 @@ class WebDavCacheManager {
       final expected = reconciled.expected;
       final cachedCount = expected == null
           ? reconciled.files.length
-          : expected.where(reconciled.files.containsKey).length;
+          : expected.toSet().where(reconciled.files.containsKey).length;
       final entries = <WebDavEntry>[
         for (final relPath in orderRelPaths(reconciled.files.keys))
           if (expected == null || expected.contains(relPath))
@@ -522,21 +652,21 @@ class WebDavCacheManager {
       final expectedList = expected is List
           ? [for (final path in expected) if (path is String && path.isNotEmpty) path]
           : null;
-      final present = <String>{};
+      final present = <String, int>{};
       for (final relPath in files.keys) {
+        final meta = files[relPath];
+        final size = meta is Map && meta['size'] is int ? meta['size'] as int : 1;
         if (verifyDisk) {
           // 只做逐文件 stat，不递归列目录；文件被系统回收后角标不会继续显示完整。
           final file = File(localFilePath(dir, relPath));
           if (!await file.exists()) continue;
         }
-        present.add(relPath);
+        present[relPath] = size;
       }
-      final complete = expectedList == null
-          ? null
-          : expectedList.isNotEmpty && expectedList.every(present.contains);
-      final cached = expectedList == null
-          ? present.length
-          : expectedList.where(present.contains).length;
+      final evaluated = expectedList == null ? null : evaluateCacheCompleteness(expectedList, total is int ? total : null, present);
+      final complete = evaluated?.complete;
+      final expectedPaths = evaluated?.expectedPaths ?? present.keys.toList();
+      final cached = expectedPaths.where(present.containsKey).length;
       return WebDavCacheSummary(
         cached: cached,
         total: total is int ? total : null,
@@ -598,17 +728,22 @@ class WebDavCacheManager {
     }
   }
 
-  static Future<void> _writeManifest(
+  static Future<bool> _writeManifest(
     Directory dir,
     String bookPath,
     String bookName,
     Map<String, Map<String, dynamic>> files,
     int? total, {
-    required List<String> expected,
+    required List<String>? expected,
   }) async {
     try {
       final target = File(_join(dir.path, _manifestName));
       final tmp = File(_join(dir.path, _manifestTmpName));
+      // 非权威列表（离线/截断）：没有可信的 expected/total，绝不写成「完整」。
+      var manifestTotal = total;
+      if (expected != null && (manifestTotal == null || expected.length > manifestTotal)) {
+        manifestTotal = expected.length;
+      }
       // 先写临时文件再改名：写到一半被杀掉，留下的也还是上一份完整的清单。
       await tmp.writeAsString(
         jsonEncode({
@@ -618,22 +753,26 @@ class WebDavCacheManager {
           'updatedAt': DateTime.now().toIso8601String(),
           // 整本多少个文件 + 期望的相对路径集合：只比数量会把「换了文件但数量
           // 相同」误判成完整，必须按路径身份判断。
-          'total': total == null || expected.length > total ? expected.length : total,
+          'total': manifestTotal,
           'expected': expected,
           'files': files,
         }),
         flush: true,
       );
       // iOS/Android 上 rename 对已存在的目标是原子替换；不能先删旧文件再改名，
-      // 否则删完/改名之间被杀掉会新旧清单都没有。Windows 等平台才退回先删后改名。
+      // 否则删完/改名之间被杀掉会新旧清单都没有。只有确认目标存在（平台不支持
+      // 覆盖）时才先删；其它 FileSystemException 不能当目标冲突，保留旧清单。
       try {
         await tmp.rename(target.path);
       } on FileSystemException {
-        if (await target.exists()) await target.delete();
+        if (!await target.exists()) rethrow;
+        await target.delete();
         await tmp.rename(target.path);
       }
+      return true;
     } catch (e) {
       LogUtils.loge('WEBDAV', 'write manifest failed: $e');
+      return false;
     }
   }
 
@@ -653,7 +792,7 @@ class WebDavCacheManager {
   static Future<({
     Map<String, Map<String, dynamic>> files,
     int? total,
-    Set<String>? expected,
+    List<String>? expected,
     bool? complete,
     int partialBytes,
     bool upToDate,
@@ -683,32 +822,43 @@ class WebDavCacheManager {
         'listed': info['listed'] ?? info['listedSize'],
         'etag': info['etag'] ?? '',
         'lm': info['lm'] ?? '',
+        'session': info['session'] ?? '',
       };
     });
     scan.files.forEach((relPath, size) {
       result.putIfAbsent(relPath, () => <String, dynamic>{'size': size});
     });
+    // 旧版清单/清单丢失：存量文件没有验证器记录，一次性按同进程弱一致信任
+    // （不重下、可计进度），重建出 v3 清单后下一轮起按新的版本状态机处理。
+    if (manifest == null || legacy) {
+      for (final info in result.values) {
+        info['session'] ??= _sessionId;
+      }
+    }
     final total = manifest?['total'];
     final totalValue = total is int ? total : null;
     final rawExpected = manifest?['expected'];
     final expected = rawExpected is List
-        ? <String>{
+        ? <String>[
             for (final path in rawExpected)
               if (path is String && path.isNotEmpty) path,
-          }
+          ]
         : null;
-    final complete = expected == null
-        ? null
-        : expected.isNotEmpty && expected.every(result.containsKey);
+    final present = <String, int>{
+      for (final entry in result.entries)
+        if (entry.value['size'] is int) entry.key: entry.value['size'] as int,
+    };
+    final complete = expected == null ? null : evaluateCacheCompleteness(expected, totalValue, present).complete;
     final samePaths = result.length == recorded.length && result.keys.every(recorded.containsKey);
+    final expectedUnique = expected != null && expected.toSet().length == expected.length;
     return (
       files: result,
       total: totalValue,
       expected: expected,
       complete: complete,
       partialBytes: scan.partialBytes,
-      // 清单丢了、还是旧版的、期望集合缺失、或者和磁盘对不上：跑完这一轮要重写。
-      upToDate: !legacy && expected != null && samePaths && totalValue != null,
+      // 清单丢了、还是旧版的、期望集合缺失/重复、或者和磁盘对不上：跑完这一轮要重写。
+      upToDate: !legacy && expectedUnique && samePaths && totalValue != null,
     );
   }
 
@@ -719,24 +869,53 @@ class WebDavCacheManager {
 
   /// 本地这份还是不是服务器上那份。
   ///
-  /// 优先比 ETag，其次比 Last-Modified；两者都没有时退回比列目录时登记的长度。
-  /// 只比长度无法发现「长度没变、内容换了」的文件。
-  static bool _sameAsListed(Map<String, dynamic>? meta, WebDavEntry entry) {
-    final recordedEtag = meta?['etag'];
-    final currentEtag = entry.etag;
-    if (recordedEtag is String && recordedEtag.isNotEmpty && currentEtag.isNotEmpty) {
-      return recordedEtag == currentEtag;
+  /// 强 ETag 优先，其次强 Last-Modified；只有能证明「同一个版本」才返回 valid。
+  /// 一侧有验证器另一侧没有、或双方都没有验证器（只有大小）都是 unknown：
+  /// 同大小不能证明同内容，在线时不能当有效缓存，离线可使用但 UI 需标记。
+  static CacheFileVersionState _sameAsListed(Map<String, dynamic>? meta, WebDavEntry entry) {
+    if (meta == null) return CacheFileVersionState.invalid;
+    final recordedEtag = _strongEtag(meta['etag']);
+    final currentEtag = _strongEtag(entry.etag);
+    if (recordedEtag.isNotEmpty && currentEtag.isNotEmpty) {
+      return recordedEtag == currentEtag ? CacheFileVersionState.valid : CacheFileVersionState.stale;
     }
-    final recordedLm = meta?['lm'];
-    final currentLm = entry.lastModified;
-    if (recordedLm is String && recordedLm.isNotEmpty && currentLm.isNotEmpty) {
-      return recordedLm == currentLm;
+    if (recordedEtag.isNotEmpty || currentEtag.isNotEmpty) {
+      return CacheFileVersionState.unknown;
     }
+    final recordedLm = meta['lm'] is String ? (meta['lm'] as String).trim() : '';
+    final currentLm = entry.lastModified.trim();
+    if (recordedLm.isNotEmpty && currentLm.isNotEmpty) {
+      return recordedLm == currentLm ? CacheFileVersionState.valid : CacheFileVersionState.stale;
+    }
+    if (recordedLm.isNotEmpty || currentLm.isNotEmpty) {
+      return CacheFileVersionState.unknown;
+    }
+    // 双方都没有验证器：本进程刚写下的文件按同进程弱一致算有效；跨启动的
+    // 只有大小，不能证明同内容 → unknown。
+    final session = meta['session'] is String ? meta['session'] as String : '';
+    if (session.isNotEmpty && session == _sessionId) return CacheFileVersionState.valid;
+    return CacheFileVersionState.unknown;
+  }
+
+  /// 强 ETag：`W/"..."` 是弱验证器，不参与强匹配。
+  static String _strongEtag(Object? raw) {
+    final value = raw is String ? raw.trim() : '';
+    if (value.isEmpty || value.startsWith('W/')) return '';
+    return value;
+  }
+
+  /// 下载任务跳过已有文件的条件：能证明同版本；或双方无验证器但长度一致
+  /// （旧版行为，只用于下载去重；完整性和进度仍只认 valid）。
+  static bool _canSkipExisting(CacheFileVersionState state, Map<String, dynamic>? meta, WebDavEntry entry) {
+    if (state == CacheFileVersionState.valid) return true;
+    // 清单丢了但磁盘上有文件：不重下，按实际文件重建清单（无法证明版本，进度不算 valid）。
+    if (state == CacheFileVersionState.invalid) return true;
+    if (state != CacheFileVersionState.unknown) return false;
     final listed = entry.contentLength;
     final recorded = meta?['listed'];
-    // 当初没记下服务器报的大小时不比：拿不到大小的服务器不该导致每次都重下。
-    if (recorded is! int || listed == null || listed <= 0) return true;
-    return recorded == listed;
+    // 服务器/目录没给大小时没法比：沿用旧行为不重下（完整性仍只认 valid）。
+    if (listed == null || listed <= 0) return true;
+    return recorded is int && recorded == listed;
   }
 
   /// 离线恢复：这本书已缓存文件的播放列表，顺序和在线时逐项一致。
@@ -765,7 +944,7 @@ class WebDavCacheManager {
         final meta = recorded[relPath];
         if (meta is Map) {
           final metaMap = Map<String, dynamic>.from(meta);
-          if (!_sameAsListed(metaMap, entry)) stale.add(relPath);
+          if (_sameAsListed(metaMap, entry) == CacheFileVersionState.stale) stale.add(relPath);
         }
       }
       return stale;
@@ -887,10 +1066,12 @@ class WebDavCacheManager {
         final nameInManifest = manifest?['bookName'];
         final total = manifest?['total'];
         final expected = manifest?['expected'];
-        final complete = expected is List
-            ? expected.isNotEmpty &&
-                expected.every((path) => path is String && path.isNotEmpty && scan.files.containsKey(path))
+        final expectedList = expected is List
+            ? [for (final path in expected) if (path is String && path.isNotEmpty) path]
             : null;
+        final complete = expectedList == null
+            ? null
+            : evaluateCacheCompleteness(expectedList, total is int ? total : null, scan.files).complete;
         // 目录在某个书库的 scope 子目录下时记录 scopeKey（旧版平铺的没有）。
         result.add(WebDavCachedBook(
           bookPath: pathInManifest is String ? pathInManifest : '',
@@ -923,28 +1104,48 @@ class WebDavCacheManager {
     return Directory(_join(_cacheRootPath!, _coversDirName));
   }
 
-  /// 封面缓存文件名。按书库加前缀：两台服务器都有 /Books/封面.jpg 时，
-  /// 各自的封面不会互相覆盖。
-  static String _coverFileName(String hrefPath) {
-    final hash = WebDavApi.djb2Hex(hrefPath);
-    final scope = WebDavStore.currentScopeKey;
-    return scope.isEmpty ? '$hash.img' : '${scope}_$hash.img';
+  /// 封面缓存按书库分目录：两台服务器都有 /Books/封面.jpg 时各存各的。
+  static Future<Directory> _coversScopeDir({String? scopeKey}) async {
+    final root = await _coversRoot();
+    final scope = scopeKey ?? WebDavStore.currentScopeKey;
+    return scope.isEmpty ? root : Directory(_join(root.path, scope));
   }
 
+  /// 封面缓存文件名（scope 目录内，按 URL 路径哈希）。
+  static String _coverFileName(String hrefPath) => '${WebDavApi.djb2Hex(hrefPath)}.img';
+
   /// 已经存到本地的封面文件；没有返回 null。
-  static Future<File?> cachedCoverFile(String hrefPath) async {
+  ///
+  /// [scopeKey] 不传时用当前配置的书库；旧版本平铺的封面文件首次访问时搬进
+  /// 当前书库目录。
+  static Future<File?> cachedCoverFile(String hrefPath, {String? scopeKey}) async {
     try {
       final root = await _coversRoot();
-      final scoped = File(_join(root.path, _coverFileName(hrefPath)));
-      if (await scoped.exists()) return scoped;
-      final scope = WebDavStore.currentScopeKey;
+      final scope = scopeKey ?? WebDavStore.currentScopeKey;
+      final dir = scope.isEmpty ? root : Directory(_join(root.path, scope));
+      final name = _coverFileName(hrefPath);
+      final target = File(_join(dir.path, name));
+      if (await target.exists()) return target;
       if (scope.isEmpty) return null;
-      // 旧版封面平铺在目录下、没有书库前缀：搬到当前书库再用。
-      final legacy = File(_join(root.path, '${WebDavApi.djb2Hex(hrefPath)}.img'));
+
+      // 上一个版本把 scope 拼在文件名里平铺在 covers 根下：搬到新布局。
+      final legacyScoped = File(_join(root.path, '${scope}_$name'));
+      if (await legacyScoped.exists()) {
+        try {
+          if (!await dir.exists()) await dir.create(recursive: true);
+          await legacyScoped.rename(target.path);
+          return target;
+        } catch (_) {
+          return legacyScoped;
+        }
+      }
+      // 更早的版本没有书库前缀：只在当前书库下搬一次。
+      final legacy = File(_join(root.path, name));
       if (!await legacy.exists()) return null;
       try {
-        await legacy.rename(scoped.path);
-        return scoped;
+        if (!await dir.exists()) await dir.create(recursive: true);
+        await legacy.rename(target.path);
+        return target;
       } catch (_) {
         return legacy;
       }
@@ -955,15 +1156,19 @@ class WebDavCacheManager {
   }
 
   /// 把封面图存到本地，下次打开书架不用再去服务器取。
-  static Future<File?> saveCoverBytes(String hrefPath, Uint8List bytes) async {
+  static Future<File?> saveCoverBytes(String hrefPath, Uint8List bytes, {String? scopeKey}) async {
     try {
-      final root = await _coversRoot();
-      if (!await root.exists()) await root.create(recursive: true);
-      final file = File(_join(root.path, _coverFileName(hrefPath)));
+      final scope = scopeKey ?? WebDavStore.currentScopeKey;
+      final dir = await _coversScopeDir(scopeKey: scope);
+      if (!await dir.exists()) await dir.create(recursive: true);
+      final file = File(_join(dir.path, _coverFileName(hrefPath)));
       await file.writeAsBytes(bytes, flush: true);
-      // 旧版没有书库前缀的封面：当前书库已经存了新的一份，旧图删掉，免得以后串读。
-      final legacy = File(_join(root.path, '${WebDavApi.djb2Hex(hrefPath)}.img'));
-      if (legacy.path != file.path && await legacy.exists()) await legacy.delete();
+      final root = await _coversRoot();
+      // 旧布局的两份文件（scope 前缀 / 无前缀）都不再读，清掉免得占空间、串读。
+      final legacyScoped = File(_join(root.path, '${scope}_${_coverFileName(hrefPath)}'));
+      if (legacyScoped.path != file.path && await legacyScoped.exists()) await legacyScoped.delete();
+      final legacy = File(_join(root.path, _coverFileName(hrefPath)));
+      if (scope.isNotEmpty && await legacy.exists()) await legacy.delete();
       return file;
     } catch (e) {
       LogUtils.loge('WEBDAV', 'saveCoverBytes failed: $e');
@@ -1102,6 +1307,7 @@ class WebDavCacheManager {
     int? limit,
     Set<String>? refreshPaths,
     Map<String, int>? knownCached,
+    bool authoritativeList = true,
   }) {
     if (files.isEmpty) return;
     if (!manual && !WebDavPrefs.autoCache) return;
@@ -1113,20 +1319,34 @@ class WebDavCacheManager {
     // 是两个任务、两份缓存，互不合并、互不覆盖。
     final scopeKey = WebDavApi(config).scopeKey;
     final jobKey = '$scopeKey|$bookPath';
+    // 合并后文件顺序可能变得以更全的清单为准：优先级起点按相对路径重新定位，
+    // 不能沿用旧下标（那会把「当前集」指到另一集）。
+    final requestedPriorityPath = priorityStartIndex >= 0 && priorityStartIndex < files.length
+        ? files[priorityStartIndex].relPathUnder(bookPath)
+        : null;
+    int remapPriority(List<WebDavEntry> merged) {
+      if (requestedPriorityPath != null) {
+        final index = merged.indexWhere((entry) => entry.relPathUnder(bookPath) == requestedPriorityPath);
+        if (index >= 0) return index;
+      }
+      return _clampIndex(priorityStartIndex, merged.length);
+    }
+
     final queuedIndex = _queue.indexWhere((job) => job.key == jobKey);
     if (queuedIndex >= 0) {
       // 还在排队：合并成一份更全的清单，别再排一个重复的。
       final queued = _queue[queuedIndex];
       final wasManual = queued.manual;
-      _mergeInto(queued, files);
+      _mergeInto(queued, files, incomingAuthoritative: authoritativeList);
       queued.refreshPaths.addAll(refreshPaths ?? const <String>{});
       queued.manual = wasManual || manual;
+      queued.authoritative = queued.authoritative || authoritativeList;
       queued.config = config;
       if (bookName.isNotEmpty) queued.bookName = bookName;
       // 自动预取每一集都会来合并一次：不能把用户手动选的「从当前集往后 N 集」
       // 起点一路推着走，否则最早那几集永远轮不到。只有手动任务本身收到新的
       // 手动请求、或者自动任务收到新起点时才更新。
-      if (!wasManual || manual) queued.priorityStartIndex = priorityStartIndex;
+      if (!wasManual || manual) queued.priorityStartIndex = remapPriority(queued.files);
       if (manual) {
         queued.autoAhead = null;
         queued.manualLimit = _mergeLimit(wasManual ? queued.manualLimit : -1, limit);
@@ -1146,12 +1366,13 @@ class WebDavCacheManager {
       final beforeLimit = active.manualLimit;
       final beforeRefresh = active.refreshPaths.length;
       final beforePaths = {for (final entry in active.files) entry.relPathUnder(active.bookPath)};
-      _mergeInto(active, files);
+      _mergeInto(active, files, incomingAuthoritative: authoritativeList);
       active.refreshPaths.addAll(refreshPaths ?? const <String>{});
       active.manual = wasManual || manual;
+      active.authoritative = active.authoritative || authoritativeList;
       active.config = config;
       if (bookName.isNotEmpty) active.bookName = bookName;
-      if (!wasManual || manual) active.priorityStartIndex = priorityStartIndex;
+      if (!wasManual || manual) active.priorityStartIndex = remapPriority(active.files);
       if (manual) {
         active.autoAhead = null;
         active.manualLimit = _mergeLimit(wasManual ? active.manualLimit : -1, limit);
@@ -1178,6 +1399,7 @@ class WebDavCacheManager {
       files: files,
       manual: manual,
       priorityStartIndex: priorityStartIndex,
+      authoritative: authoritativeList,
     )
       ..autoAhead = ahead
       ..manualLimit = manual ? limit : null;
@@ -1207,17 +1429,23 @@ class WebDavCacheManager {
 
   static void _mergeInto(
     _DownloadJob job,
-    List<WebDavEntry> files,
-  ) {
-    // 以更全的清单为主：文件夹视图/旧列表这种子集不能把完整清单降级或改序。
-    final incomingIsFuller = files.length >= job.files.length;
-    final base = incomingIsFuller ? files : job.files;
-    final extra = incomingIsFuller ? job.files : files;
+    List<WebDavEntry> files, {
+    bool incomingAuthoritative = false,
+  }) {
+    // 权威清单（完整目录）比任何旧子集都可信：服务器删集/换集后不能继续
+    // 把旧路径当成「这本书应该有的文件」，否则 expected 永远凑不齐、进度
+    // 也永远到不了 100%。权威清单直接替换路径集合；非权威清单才按
+    // 「更全的为主」做并集。
+    final incomingWins = incomingAuthoritative || files.length >= job.files.length;
+    final base = incomingWins ? files : job.files;
+    final extra = incomingWins ? job.files : files;
+    final keepExtra = !incomingAuthoritative;
     final known = {for (final entry in base) entry.relPathUnder(job.bookPath)};
     job.files = List<WebDavEntry>.unmodifiable([
       ...base,
-      for (final entry in extra)
-        if (!known.contains(entry.relPathUnder(job.bookPath))) entry,
+      if (keepExtra)
+        for (final entry in extra)
+          if (!known.contains(entry.relPathUnder(job.bookPath))) entry,
     ]);
     _progress[job.key] = [_progress[job.key]?[0] ?? 0, job.files.length];
     // 合并时不再重扫整本书：自动预取每切一集都会合并一次，手动任务
@@ -1232,19 +1460,33 @@ class WebDavCacheManager {
   static Future<void> _primeProgress(_DownloadJob job, {Map<String, int>? knownCached}) async {
     try {
       var cached = knownCached;
-      if (cached == null) {
-        final dir = await existingBookDir(job.bookPath, scopeKey: job.scopeKey);
-        if (dir == null) return;
-        cached = (await _scan(dir)).files;
+      var recorded = <String, dynamic>{};
+      final dir = await existingBookDir(job.bookPath, scopeKey: job.scopeKey);
+      if (dir != null) {
+        recorded = _filesOf(await _readManifest(dir));
+        cached ??= (await _scan(dir)).files;
       }
+      if (cached == null) return;
       var done = 0;
       for (final entry in job.files) {
-        if (cached.containsKey(entry.relPathUnder(job.bookPath))) done++;
+        final relPath = entry.relPathUnder(job.bookPath);
+        if (!cached.containsKey(relPath)) continue;
+        final meta = recorded[relPath];
+        // 进度 done 只统计能证明同版本的 valid；unknown（同大小/无验证器）不算。
+        if (meta is Map && _sameAsListed(Map<String, dynamic>.from(meta), entry) == CacheFileVersionState.valid) {
+          done++;
+        }
       }
       final current = job.files;
       if (identical(_active, job) || _queue.contains(job)) {
         _progress[job.key] = [done, current.length];
-        _fire(WebDavCacheEvent(bookPath: job.bookPath, done: done, total: current.length, finished: false));
+        _fire(WebDavCacheEvent(
+          bookPath: job.bookPath,
+          done: done,
+          total: current.length,
+          finished: false,
+          scopeKey: job.scopeKey,
+        ));
       }
     } catch (_) {}
   }
@@ -1280,7 +1522,13 @@ class WebDavCacheManager {
     for (final job in doomed) {
       _queue.remove(job);
       if (!_queue.any((other) => other.key == job.key)) _progress.remove(job.key);
-      _fire(WebDavCacheEvent(bookPath: bookPath, done: 0, total: job.files.length, finished: true));
+      _fire(WebDavCacheEvent(
+        bookPath: bookPath,
+        done: 0,
+        total: job.files.length,
+        finished: true,
+        scopeKey: job.scopeKey,
+      ));
     }
   }
 
@@ -1487,6 +1735,7 @@ class WebDavCacheManager {
       total: job.files.length,
       finished: true,
       failed: job.failedFiles,
+      scopeKey: job.scopeKey,
     ));
   }
 
@@ -1503,7 +1752,10 @@ class WebDavCacheManager {
     final files = job.files;
     // 这一份清单就是「这本书应该有哪些文件」的身份集合：完整性按路径集合判断，
     // 不能只看文件数量（数量相同但换了集数的缓存不是完整书）。
-    final expectedPaths = <String>[for (final entry in files) entry.relPathUnder(bookPath)];
+    // 非权威列表（离线子集/截断）不写 expected：写成完整集合会把缺角冒充成整本。
+    final expectedPaths = job.authoritative
+        ? <String>[for (final entry in files) entry.relPathUnder(bookPath)]
+        : null;
     void watchNetwork() {
       if (!_isRunnable(job)) job.abort(_AbortReason.interrupted);
     }
@@ -1549,12 +1801,16 @@ class WebDavCacheManager {
           final relPath = entry.relPathUnder(bookPath);
           final target = File(localFilePath(dir, relPath));
           final meta = recorded[relPath];
-          if (meta != null && _sameAsListed(meta, entry) && await target.exists()) continue;
+          if (meta != null &&
+              _canSkipExisting(_sameAsListed(meta, entry), meta, entry) &&
+              await target.exists()) {
+            continue;
+          }
           final expectedBytes = entry.contentLength ?? 0;
           final part = File('${target.path}$_partSuffix');
           if (expectedBytes > 0 &&
               await part.exists() &&
-              _partVersionMatches(await _readPartMeta(part), entry, expectedBytes)) {
+              _partVersionMatches(await _readPartMeta(part), entry, expectedBytes) == PartVersionState.match) {
             final length = await part.length();
             need += expectedBytes > length ? expectedBytes - length : 0;
           } else {
@@ -1576,9 +1832,12 @@ class WebDavCacheManager {
           return _RunOutcome.interrupted;
         }
       }
-      // 只多不少：文件夹视图缓存的可能是这本书的一部分，别把总数改小了。
-      var total = reconciled.total ?? 0;
-      if (files.length > total) total = files.length;
+      // 权威清单就是「这本书现在应该有哪些文件」：总数以它为准。旧清单更大的
+      // total（服务器删集/换集之前的）必须收小，否则 expected.length != total
+      // 会永远判不完整，整本缓存永远显示没下完。非权威任务不写 total/expected，
+      // 这里的值只用于本地清单重写判断，沿用「只多不少」避免把已知总数改小。
+      var total = files.length;
+      if (!job.authoritative && (reconciled.total ?? 0) > total) total = reconciled.total!;
       // 清单需要重写（丢了、旧版的、对不上）而这一轮一个文件都没下：结束时补写一次。
       var manifestStale = !(reconciled.upToDate && total == reconciled.total);
       var filesSinceManifest = 0;
@@ -1586,10 +1845,19 @@ class WebDavCacheManager {
       final api = WebDavApi(job.config);
       var done = 0;
       for (final entry in files) {
-        if (recorded.containsKey(entry.relPathUnder(bookPath))) done++;
+        final relPath = entry.relPathUnder(bookPath);
+        final meta = recorded[relPath];
+        // 初始进度只算 valid（能证明同版本且文件存在）；stale/unknown 重下后由成功分支 +1。
+        if (meta != null && _sameAsListed(meta, entry) == CacheFileVersionState.valid) done++;
       }
       _progress[job.key] = [done, files.length];
-      _fire(WebDavCacheEvent(bookPath: bookPath, done: done, total: files.length, finished: false));
+      _fire(WebDavCacheEvent(
+        bookPath: bookPath,
+        done: done,
+        total: files.length,
+        finished: false,
+        scopeKey: job.scopeKey,
+      ));
 
       var consecutiveFailures = 0;
       for (final index in order) {
@@ -1607,8 +1875,10 @@ class WebDavCacheManager {
         // 已经登记过的文件重下（服务器内容变了）时，done 里已经算过它一次了，
         // 成功后不能再加，否则进度会出现 2/1。
         final wasRecorded = recorded.containsKey(relPath);
+        final wasCounted = wasRecorded &&
+            _sameAsListed(recorded[relPath], entry) == CacheFileVersionState.valid;
         if (wasRecorded &&
-            _sameAsListed(recorded[relPath], entry) &&
+            _canSkipExisting(_sameAsListed(recorded[relPath], entry), recorded[relPath], entry) &&
             await target.exists()) {
           continue;
         }
@@ -1632,8 +1902,9 @@ class WebDavCacheManager {
             'listed': entry.contentLength,
             'etag': entry.etag,
             'lm': entry.lastModified,
+            'session': _sessionId,
           };
-          if (!wasRecorded) done++;
+          if (!wasCounted) done++;
           manifestStale = true;
           filesSinceManifest++;
           final now = DateTime.now();
@@ -1641,17 +1912,20 @@ class WebDavCacheManager {
           if (filesSinceManifest >= 10 ||
               now.difference(lastManifestWrite) >= const Duration(seconds: 5)) {
             if (await dir.exists()) {
-              await _writeManifest(
+              final wrote = await _writeManifest(
                 dir,
                 bookPath,
                 job.bookName,
                 recorded,
-                total,
+                job.authoritative ? total : null,
                 expected: expectedPaths,
               );
-              filesSinceManifest = 0;
-              lastManifestWrite = now;
-              manifestStale = false;
+              // 清单真正写成功才清脏标记；失败保留旧文件，下次继续重试。
+              if (wrote) {
+                filesSinceManifest = 0;
+                lastManifestWrite = now;
+                manifestStale = false;
+              }
             }
           }
         }
@@ -1662,6 +1936,7 @@ class WebDavCacheManager {
           total: files.length,
           finished: false,
           failed: job.failedFiles,
+          scopeKey: job.scopeKey,
         ));
       }
       // 中断/取消时也尽量落一次清单（目录已经没了就跳过）：保住已下文件的 ETag，
@@ -1672,7 +1947,7 @@ class WebDavCacheManager {
           bookPath,
           job.bookName,
           recorded,
-          total,
+          job.authoritative ? total : null,
           expected: expectedPaths,
         );
       }
@@ -1734,10 +2009,17 @@ class WebDavCacheManager {
 
   static Future<void> _writePartMeta(File part, WebDavEntry entry, int? expected, {String? session}) async {
     try {
+      final strongEtag = _strongEtag(entry.etag);
+      final validatorType = strongEtag.isNotEmpty
+          ? 'etag'
+          : (entry.lastModified.trim().isNotEmpty
+              ? 'lm'
+              : (entry.etag.trim().isNotEmpty ? 'weak' : 'none'));
       await _partMeta(part).writeAsString(
         jsonEncode({
-          'v': 1,
+          'v': 2,
           'session': session ?? _sessionId,
+          'validatorType': validatorType,
           'etag': entry.etag,
           'lm': entry.lastModified,
           'size': expected ?? 0,
@@ -1761,18 +2043,33 @@ class WebDavCacheManager {
     }
   }
 
-  /// 残片是不是当前服务器版本的。没有版本校验（无 ETag / Last-Modified）时，
-  /// 只允许同一进程内的残片续传；跨启动一律视为版本未知。
-  static bool _partVersionMatches(Map<String, dynamic>? meta, WebDavEntry entry, int? expected) {
-    if (meta == null) return false;
+  /// 残片是不是当前服务器版本的。
+  ///
+  /// 状态机（D9）：双方 ETag 相同=match；不同=restart；当前有而残片无=restart；
+  /// 当前无而残片有=restart；双方都无验证器时只有同进程（session 相同）才 match，
+  /// 跨进程 unknown（不可续传）。弱 ETag 不参与强匹配。
+  static PartVersionState _partVersionMatches(Map<String, dynamic>? meta, WebDavEntry entry, int? expected) {
+    if (meta == null) return PartVersionState.restart;
     final metaSize = meta['size'] is num ? (meta['size'] as num).toInt() : 0;
-    if (expected != null && expected > 0 && metaSize != expected) return false;
-    final metaEtag = meta['etag'] is String ? meta['etag'] as String : '';
-    final metaLm = meta['lm'] is String ? meta['lm'] as String : '';
-    if (entry.etag.isNotEmpty && metaEtag.isNotEmpty) return entry.etag == metaEtag;
-    if (entry.lastModified.isNotEmpty && metaLm.isNotEmpty) return entry.lastModified == metaLm;
+    if (expected != null && expected > 0 && metaSize != expected) return PartVersionState.restart;
+    final metaEtag = _strongEtag(meta['etag']);
+    final currentEtag = _strongEtag(entry.etag);
+    if (currentEtag.isNotEmpty && metaEtag.isNotEmpty) {
+      return currentEtag == metaEtag ? PartVersionState.match : PartVersionState.restart;
+    }
+    if (currentEtag.isNotEmpty || metaEtag.isNotEmpty) {
+      // 一侧有强 ETag、另一侧没有：无法证明是同一版本，不能拼残片。
+      return PartVersionState.restart;
+    }
+    final metaLm = meta['lm'] is String ? (meta['lm'] as String).trim() : '';
+    final currentLm = entry.lastModified.trim();
+    if (currentLm.isNotEmpty && metaLm.isNotEmpty) {
+      return currentLm == metaLm ? PartVersionState.match : PartVersionState.restart;
+    }
+    if (currentLm.isNotEmpty || metaLm.isNotEmpty) return PartVersionState.restart;
     final session = meta['session'] is String ? meta['session'] as String : '';
-    return session.isNotEmpty && session == _sessionId;
+    if (session.isNotEmpty && session == _sessionId) return PartVersionState.match;
+    return PartVersionState.unknown;
   }
 
   static Future<void> _deletePart(File part) async {
@@ -1845,7 +2142,7 @@ class WebDavCacheManager {
           LogUtils.logw('WEBDAV', 'part oversized for ${entry.name}: $length > $expectedSize, restart');
           await _deletePart(part);
         } else if (expectedSize != null && length == expectedSize) {
-          if (_partVersionMatches(meta, entry, expectedSize)) {
+          if (_partVersionMatches(meta, entry, expectedSize) == PartVersionState.match) {
             // 上次其实已经下完、只是没来得及改名：版本校验通过后直接转正。
             await _promote(part, target);
             return _FileResult.ok;
@@ -1853,7 +2150,7 @@ class WebDavCacheManager {
           LogUtils.logw('WEBDAV', 'part size matches but version unknown for ${entry.name}, restart');
           await _deletePart(part);
         } else {
-          if (!_partVersionMatches(meta, entry, expectedSize)) {
+          if (_partVersionMatches(meta, entry, expectedSize) != PartVersionState.match) {
             LogUtils.logw('WEBDAV', 'part version unknown/changed for ${entry.name}, restart');
             await _deletePart(part);
           } else {

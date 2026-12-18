@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:echoread/business/utils/dialog_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
 import 'package:echoread/business/webdav/webdav_prefs.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
 import 'package:echoread/main.dart';
 import 'package:easy_localization/easy_localization.dart';
@@ -88,7 +90,12 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
 
   Future<void> _deleteBook(WebDavCachedBook book) async {
     // 正在播放的书清了缓存，之后切到没缓存的集会失败，先说一声。
-    if (WebDavPlayback.nowPlaying()?.bookPath == book.bookPath) {
+    // 书库身份：目录在 scope 子目录下用目录的 scope，旧版平铺目录按当前书库兼容。
+    final identity = BookIdentity(
+      scopeKey: book.scopeKey ?? WebDavStore.currentScopeKey,
+      bookPath: book.bookPath,
+    );
+    if (WebDavPlayback.isPlaying(identity)) {
       await _showPlayingBookWarning();
       if (!mounted) return;
     }

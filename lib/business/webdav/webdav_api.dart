@@ -206,7 +206,12 @@ class WebDavApi {
   ///
   /// 跳到别的主机时不再带密码。否则服务器上的一个跳转、或者被改了配置的反向代理，
   /// 就能把 WebDAV 的账号密码原样送到第三方手里。
-  Future<http.StreamedResponse> getWithRedirects(String hrefPath, {String? range, String? ifRange}) async {
+  Future<http.StreamedResponse> getWithRedirects(
+    String hrefPath, {
+    String? range,
+    String? ifRange,
+    Map<String, String>? extraHeaders,
+  }) async {
     final origin = config.uriFor('/');
     var uri = config.uriFor(hrefPath);
     for (var hop = 0; ; hop++) {
@@ -215,6 +220,7 @@ class WebDavApi {
         ..headers.addAll(_sameOrigin(uri, origin) ? authHeaders : const <String, String>{});
       if (range != null && range.isNotEmpty) request.headers['Range'] = range;
       if (ifRange != null && ifRange.isNotEmpty) request.headers['If-Range'] = ifRange;
+      if (extraHeaders != null) request.headers.addAll(extraHeaders);
       final response = await sharedClient.send(request).timeout(timeout);
       if (hop >= 3 || !_isRedirect(response.statusCode)) return response;
       final location = response.headers['location'];
@@ -230,6 +236,9 @@ class WebDavApi {
   static void closeBody(http.StreamedResponse response) {
     try {
       unawaited(response.stream.listen((_) {}, cancelOnError: true).cancel());
+    } on StateError {
+      // 单订阅流已经被消费完（音频窗口正常读完）：没有残余正文要丢弃，不是错误。
+      // 这里再 listen 必然抛 "Stream has already been listened to"，不能记成错误日志。
     } catch (e) {
       LogUtils.loge('WEBDAV', 'close response body failed: $e');
     }

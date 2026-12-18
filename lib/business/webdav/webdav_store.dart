@@ -149,6 +149,16 @@ class WebDavStore {
   /// 读单条记录：先读当前书库，读不到再兼容旧版无隔离数据并搬过来。
   static String? readScopedRecord(String baseKey) => _readWithLegacy(baseKey, _recordKey(baseKey));
 
+  /// 显式按某个书库读记录（不迁移旧数据）。切换服务器时结算旧段用：
+  /// 此时 currentScopeKey 已经是新书库，读旧段必须指定旧 scope。
+  static String? readScopedRecordAt(String baseKey, String scopeKey) =>
+      SPUtils.prefs?.getString(_recordKey(baseKey, scopeKey));
+
+  /// 显式写到某个书库（不删除旧版无隔离键）。切换服务器时结算旧段用。
+  static void writeScopedRecordAt(String baseKey, String value, String scopeKey) {
+    unawaited(_persistString(_recordKey(baseKey, scopeKey), value, baseKey));
+  }
+
   static void writeScopedRecord(String baseKey, String value) {
     unawaited(_persistString(_recordKey(baseKey), value, baseKey));
   }
@@ -183,39 +193,102 @@ class WebDavStore {
 
   // ------------------------------------------------------------ 服务器配置
 
+  /// 测试用：替换配置 JSON 的写盘实现（模拟磁盘写失败）。
+  @visibleForTesting
+  static Future<bool> Function(String key, String value)? configWriteOverride;
+
+  /// 测试用：替换配置 JSON 的删除实现（模拟删除失败）。
+  @visibleForTesting
+  static Future<bool> Function(String key)? configRemoveOverride;
+
+  static Future<bool> _writeConfigJson(String value) async {
+    final override = configWriteOverride;
+    if (override != null) return override(_keyConfig, value);
+    return SPUtils.prefs?.setString(_keyConfig, value) ?? false;
+  }
+
+  static Future<bool> _removeConfigJson() async {
+    final override = configRemoveOverride;
+    if (override != null) return override(_keyConfig);
+    return SPUtils.prefs?.remove(_keyConfig) ?? false;
+  }
+
+  /// 把安全存储里的密码恢复到旧值（配置写失败时回滚用）。
+  static Future<void> _restoreCredential(String? previous) async {
+    try {
+      final restored = previous == null || previous.isEmpty
+          ? await SecureStore.delete(SecureStore.webdavPassword)
+          : await SecureStore.write(SecureStore.webdavPassword, previous);
+      if (!restored) LogUtils.loge('WEBDAV', 'restore previous credential failed');
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'restore previous credential failed: $e');
+    }
+  }
+
+  /// 保存配置与密码作为一个事务（D14）：
+  /// * 新密码进安全存储成功后才写配置；
+  /// * 凭据写失败时不写配置；
+  /// * 配置写失败时把安全存储与内存会话密码回滚到旧值；
+  /// * revision 只在配置真正写成功后递增。
   static Future<bool> saveConfig(WebDavConfig config) async {
     // 先读旧配置：判断「没填密码时能不能沿用会话密码」必须看保存前的账号。
     final previous = _decodeConfig();
+    // 旧凭据（安全存储里的密码）和旧会话密码：失败时回滚到这两个值。
+    final previousCredential = SecureStore.read(SecureStore.webdavPassword);
+    final previousSessionPassword = _sessionPassword;
+    // 服务器/账号是否没变：决定「没填密码时能不能沿用会话密码」。
+    final sameAccount = previous != null &&
+        previous.scheme == config.scheme &&
+        previous.displayHost == config.displayHost &&
+        previous.rootPath == config.rootPath &&
+        previous.username == config.username;
     lastCredentialCleanupFailed = false;
+    lastConfigWriteFailed = false;
+
     var passwordStored = true;
-    if (config.rememberPassword && config.password.isNotEmpty) {
+    final wantsStoredPassword = config.rememberPassword && config.password.isNotEmpty;
+    if (wantsStoredPassword) {
       // 勾了记住密码：进安全存储（iOS 钥匙串），配置文件里只留空串。
       passwordStored = await SecureStore.write(SecureStore.webdavPassword, config.password);
+      if (!passwordStored) {
+        // 新密码没写进安全存储：配置也不能写，否则会留下「勾了记住密码但
+        // 重启后没有密码」的坏配置。把缓存里的凭据恢复成旧值后放弃本次保存。
+        await _restoreCredential(previousCredential);
+        lastConfigWriteFailed = true;
+        LogUtils.loge('WEBDAV', 'save secure credential failed, config not written');
+        return false;
+      }
     } else {
       // 不记住：连安全存储里的旧密码一起清掉，别留死凭据。
+      // 清不掉时仍写配置（用户明确关掉了记住密码），但要如实标记，界面不能
+      // 显示「已保存」。配置里 rememberPassword 为 false，旧密码不会被读出来。
       final cleared = await SecureStore.delete(SecureStore.webdavPassword);
       if (!cleared) {
+        // 旧密码没删掉，而新配置又要求「记住密码」但没填新密码：一旦落盘，
+        // loadConfig 会把旧服务器的密码读出来发给新服务器。宁可保存失败，
+        // 也不能把凭据串给另一台服务器。
+        if (config.rememberPassword && config.password.isEmpty && !sameAccount) {
+          lastConfigWriteFailed = true;
+          LogUtils.loge('WEBDAV', 'old credential undeletable and new account has no password, config not written');
+          return false;
+        }
         lastCredentialCleanupFailed = true;
         LogUtils.loge('WEBDAV', 'old secure credential could not be removed');
       }
     }
     if (config.password.isNotEmpty) {
       _sessionPassword = config.password;
-    } else {
+    } else if (!sameAccount) {
       // 没填密码（没勾「记住密码」）：只有服务器和账号都没换，才沿用本次运行期记住的那个。
       // 换了服务器还带旧密码过去，等于把密码发给了别人。
-      final sameAccount = previous != null &&
-          previous.scheme == config.scheme &&
-          previous.displayHost == config.displayHost &&
-          previous.rootPath == config.rootPath &&
-          previous.username == config.username;
-      if (!sameAccount) _sessionPassword = '';
+      _sessionPassword = '';
     }
-    lastConfigWriteFailed = false;
-    final wroteConfig = await SPUtils.prefs?.setString(_keyConfig, jsonEncode(config.toJson())) ?? false;
+    final wroteConfig = await _writeConfigJson(jsonEncode(config.toJson()));
     if (!wroteConfig) {
-      // 配置没落盘时不能通知「已保存」：界面会以为新地址生效了。
+      // 配置没落盘：安全存储和会话密码都回滚到旧值，旧配置才能继续用。
       lastConfigWriteFailed = true;
+      _sessionPassword = previousSessionPassword;
+      await _restoreCredential(previousCredential);
       LogUtils.loge('WEBDAV', 'save config to preferences failed');
       return false;
     }
@@ -318,18 +391,25 @@ class WebDavStore {
 
   /// 断开连接。返回密码是否真的从安全存储里清除；配置一定会被删掉。
   ///
-  /// 钥匙串/Keystore 删除失败时不能显示「已断开」——密码可能还留在系统里。
+  /// 先删配置、成功后再清安全存储和会话密码（D14）：配置删除失败时旧配置
+  /// 和本次会话密码都必须保留，下次启动还能继续用旧服务器。
   static Future<bool> clearConfig() async {
-    _sessionPassword = '';
     lastConfigDeleteFailed = false;
-    final passwordCleared = await SecureStore.delete(SecureStore.webdavPassword);
+    lastCredentialCleanupFailed = false;
     // 先删配置再通知：和 saveConfig 同理，不能让界面在删除完成前读到旧配置。
-    final configRemoved = await SPUtils.prefs?.remove(_keyConfig) ?? false;
+    final configRemoved = await _removeConfigJson();
     if (!configRemoved) {
-      // 配置还在盘上：不能通知界面「已断开」，否则下次启动又连回旧服务器。
+      // 配置还在盘上：不能清密码、不能通知界面「已断开」，否则下次启动又连回旧服务器。
       lastConfigDeleteFailed = true;
       LogUtils.loge('WEBDAV', 'clear config from preferences failed');
       return false;
+    }
+    _sessionPassword = '';
+    final passwordCleared = await SecureStore.delete(SecureStore.webdavPassword);
+    if (!passwordCleared) {
+      // 配置已经断开，但钥匙串/Keystore 里的旧密码可能还在：如实返回 false。
+      lastCredentialCleanupFailed = true;
+      LogUtils.loge('WEBDAV', 'clear secure credential failed');
     }
     revision.value++;
     return passwordCleared;
@@ -479,22 +559,23 @@ class WebDavStore {
     return Directory('${docs.path}${Platform.pathSeparator}custom_covers');
   }
 
-  static Future<Directory> _customCoverDir() async {
+  static Future<Directory> _customCoverDir([String? scopeKey]) async {
     final base = await _customCoverBaseDir();
-    final scope = currentScopeKey;
+    final scope = scopeKey ?? currentScopeKey;
     return scope.isEmpty ? base : Directory('${base.path}${Platform.pathSeparator}$scope');
   }
 
   static String _customCoverKey(String bookPath) => WebDavApi.djb2Hex(bookPath);
 
-  static String _customCoverRevKey(String bookPath) =>
-      _scopedKey('webdav_custom_cover_rev_', _customCoverKey(bookPath));
+  static String _customCoverRevKey(String bookPath, [String? scopeKey]) =>
+      _scopedKey('webdav_custom_cover_rev_', _customCoverKey(bookPath), scopeKey);
 
-  static int _customCoverVersion(String bookPath) =>
-      SPUtils.prefs?.getInt(_customCoverRevKey(bookPath)) ?? 0;
+  static int _customCoverVersion(String bookPath, [String? scopeKey]) =>
+      SPUtils.prefs?.getInt(_customCoverRevKey(bookPath, scopeKey)) ?? 0;
 
   /// 当前自定义封面的版本号（BookCover 用它感知「刚换了封面」）。
-  static int customCoverVersionOf(String bookPath) => _customCoverVersion(bookPath);
+  static int customCoverVersionOf(String bookPath, {String? scopeKey}) =>
+      _customCoverVersion(bookPath, scopeKey);
 
   /// 存用户选的封面。返回存下来的文件路径（失败 null）。
   static Future<String?> saveCustomCover(String bookPath, String sourcePath) async {
@@ -525,14 +606,15 @@ class WebDavStore {
   }
 
   /// 用户自定义的封面文件；没设过返回 null。
-  static Future<String?> loadCustomCover(String bookPath) async {
+  static Future<String?> loadCustomCover(String bookPath, {String? scopeKey}) async {
     final key = _customCoverKey(bookPath);
-    final dir = await _customCoverDir();
+    final dir = await _customCoverDir(scopeKey);
     for (final ext in const ['png', 'jpg']) {
       final file = File('${dir.path}${Platform.pathSeparator}$key.$ext');
       if (await file.exists()) return file.path;
     }
-    // 旧版封面平铺在 custom_covers 下：兼容读一次。
+    // 旧版封面平铺在 custom_covers 下：兼容读一次（仅当前书库）。
+    if (scopeKey != null && scopeKey != currentScopeKey) return null;
     final legacyDir = await _customCoverBaseDir();
     if (legacyDir.path == dir.path) return null;
     for (final ext in const ['png', 'jpg']) {
@@ -670,31 +752,37 @@ class WebDavStore {
   /// 已确认书目录里没有封面图时存这个值，免得每次都去列目录。
   static const String noCover = '-';
 
-  static String _coverHrefKey(String bookPath) =>
-      _scopedKey(_coverPrefix, WebDavApi.djb2Hex(bookPath));
+  static String _coverHrefKey(String bookPath, [String? scopeKey]) =>
+      _scopedKey(_coverPrefix, WebDavApi.djb2Hex(bookPath), scopeKey);
 
   static String _legacyCoverHrefKey(String bookPath) =>
       '$_coverPrefix${WebDavApi.djb2Hex(bookPath)}';
 
-  static void saveCoverHref(String bookPath, String hrefPath) {
+  static void saveCoverHref(String bookPath, String hrefPath, {String? scopeKey}) {
     final prefs = SPUtils.prefs;
     if (prefs == null) return;
-    final key = _coverHrefKey(bookPath);
+    final key = _coverHrefKey(bookPath, scopeKey);
     final legacy = _legacyCoverHrefKey(bookPath);
     prefs.setString(key, hrefPath);
-    if (key != legacy) prefs.remove(legacy);
+    if (key != legacy && (scopeKey == null || scopeKey == currentScopeKey)) prefs.remove(legacy);
   }
 
-  static String? loadCoverHref(String bookPath) {
-    final href = _readWithLegacy(_legacyCoverHrefKey(bookPath), _coverHrefKey(bookPath));
+  static String? loadCoverHref(String bookPath, {String? scopeKey}) {
+    final target = _coverHrefKey(bookPath, scopeKey);
+    // 显式按别的书库读：只认那个书库，不串读旧版平铺数据。
+    if (scopeKey != null && scopeKey != currentScopeKey) {
+      final value = SPUtils.prefs?.getString(target);
+      return value == null || value.isEmpty ? null : value;
+    }
+    final href = _readWithLegacy(_legacyCoverHrefKey(bookPath), target);
     return href == null || href.isEmpty ? null : href;
   }
 
-  static void clearCoverHref(String bookPath) {
+  static void clearCoverHref(String bookPath, {String? scopeKey}) {
     final prefs = SPUtils.prefs;
     if (prefs == null) return;
-    prefs.remove(_coverHrefKey(bookPath));
-    prefs.remove(_legacyCoverHrefKey(bookPath));
+    prefs.remove(_coverHrefKey(bookPath, scopeKey));
+    if (scopeKey == null || scopeKey == currentScopeKey) prefs.remove(_legacyCoverHrefKey(bookPath));
   }
 
   // -------------------------------------------------------- 书架扫描结果

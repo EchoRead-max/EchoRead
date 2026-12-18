@@ -48,6 +48,10 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
   /// 这份配置对应的书库隔离键：缓存读写都按它定位。
   String get _scopeKey => WebDavApi(widget.config).scopeKey;
 
+  /// [path] 是不是当前正在播放的书（必须同时比较书库与路径）。
+  bool _isPlayingPath(String path) =>
+      WebDavPlayback.isPlaying(BookIdentity(scopeKey: _scopeKey, bookPath: path));
+
   late final String _startPath = widget.initialPath;
   late String _path;
 
@@ -186,10 +190,10 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
     final files = WebDavPlayback.audioFilesOf(_entries);
     final now = WebDavPlayback.nowPlaying();
     // 这个目录已经在播放器里：直接跳到点的那一集。出错后的队列是空的，要重新载入。
-    if (now != null && now.bookPath == _path && now.fileCount == files.length) {
+    if (now != null && _isPlayingPath(_path) && now.fileCount == files.length) {
       if (player.processingState != ProcessingState.idle) {
         await WebDavPlayback.seekTo(index);
-        unawaited(PlayerUtils.play());
+        PlayerUtils.startPlayback();
         // 快速路径和下面的全新载入一样: 点了就播, 播了就进播放页。
         if (mounted) unawaited(Get.to<void>(() => const Player()));
         return;
@@ -450,8 +454,8 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
         icon: Icons.folder_rounded,
         iconColor: AppUi.folderAccent(context),
         name: entry.name,
-        playing: now != null && now.bookPath == entry.hrefPath && player.playing,
-        highlighted: now != null && now.bookPath == entry.hrefPath,
+        playing: _isPlayingPath(entry.hrefPath) && player.playing,
+        highlighted: _isPlayingPath(entry.hrefPath),
         onTap: () => _open(entry.hrefPath),
         onLongPress: () => _showFolderActions(entry),
         trailing: cacheChip != null
@@ -469,7 +473,7 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
     final playable = WebDavPlayback.isPlayableEntry(entry);
     // 播放列表是「这个目录里能播的文件」，下标要按这个口径算，才和 nowPlaying().fileIndex 对得上。
     final playableIndex = _playableIndexOf(entry);
-    final isCurrentTrack = playable && now != null && now.bookPath == _path && now.fileIndex == playableIndex;
+    final isCurrentTrack = playable && _isPlayingPath(_path) && now != null && now.fileIndex == playableIndex;
     return _buildRowShell(
       context,
       icon: playable ? Icons.music_note_rounded : Icons.music_off_rounded,

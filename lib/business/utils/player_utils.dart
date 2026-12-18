@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:audio_service/audio_service.dart';
 import 'package:echoread/business/utils/log_utils.dart';
 import 'package:just_audio/just_audio.dart' show LoopMode;
@@ -18,27 +20,55 @@ class PlayerUtils {
   // 播放器调用兜底：真正的播放错误由 player.errorStream 统一恢复和提示，
   // 这里只防止 Future 抛错变成未处理异步异常（UI 层大量 fire-and-forget 调用）。
 
-  static Future<void> play() async {
+  /// 发起播放并立即返回。
+  ///
+  /// just_audio 的 `play()` Future 要到暂停/停止/播完才完成：`await` 它会把页面、
+  /// 恢复链路、睡眠恢复全部挂在「播放中」，表现为点播放没反应、切书卡加载。
+  /// 所有「发起播放」的入口都必须走这里；只有确实要等播放结束的场景才需要等待。
+  static void startPlayback() {
     try {
-      await player.play();
+      unawaited(player.play().catchError((Object e) {
+        LogUtils.loge('PLAYER', 'play failed: $e');
+      }));
     } catch (e) {
       LogUtils.loge('PLAYER', 'play failed: $e');
     }
   }
 
-  static Future<void> pause() async {
+  /// 兼容旧调用：签名不变，但语义改为非阻塞启动（立即返回）。
+  static Future<void> play() async {
+    startPlayback();
+  }
+
+  /// 真正暂停并返回结果。睡眠定时 / 失败恢复需要知道「是否真的停住了」，
+  /// 不能像旧版那样吞掉异常后当成暂停成功。
+  static Future<bool> pauseWithResult() async {
     try {
       await player.pause();
+      return !player.playing;
     } catch (e) {
       LogUtils.loge('PLAYER', 'pause failed: $e');
+      return false;
     }
   }
 
+  static Future<void> pause() async {
+    await pauseWithResult();
+  }
+
   static Future<void> seek(Duration position, {int? index}) async {
+    await seekWithResult(position, index: index);
+  }
+
+  /// 真正 seek 并返回是否成功：睡眠恢复需要知道「有没有真的跳到记录的位置」，
+  /// 失败时不能把停止记录清掉。
+  static Future<bool> seekWithResult(Duration position, {int? index}) async {
     try {
       await player.seek(position, index: index);
+      return true;
     } catch (e) {
       LogUtils.loge('PLAYER', 'seek failed: $e');
+      return false;
     }
   }
 

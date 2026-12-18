@@ -545,6 +545,7 @@ class BookCover extends StatefulWidget {
     this.config,
     this.metaCoverUrl = '',
     this.label = '',
+    this.scopeKey = '',
     this.radius = AppUi.radiusSmall,
     this.iconSize = 32,
     this.progressFraction,
@@ -554,6 +555,9 @@ class BookCover extends StatefulWidget {
   final WebDavConfig? config;
   final String metaCoverUrl;
   final String label;
+
+  /// 这本书所属书库。不传时按 [config] 推导，再退回当前配置。
+  final String scopeKey;
   final double radius;
   final double iconSize;
 
@@ -562,17 +566,42 @@ class BookCover extends StatefulWidget {
   final double? progressFraction;
 
   /// 书架重新扫描成功后调用：上次因为断网失败的书再试一次。
-  static void resetFailures() => _BookCoverState._failed.clear();
+  /// 给了 [scopeKey] 只清这个书库的；不传清全部。
+  static void resetFailures({String? scopeKey}) => _BookCoverState._failed
+      .removeWhere((key) => scopeKey == null || key.startsWith('$scopeKey|'));
+
+  /// 本地可见的封面文件：自定义 → 已解析的目录封面（本地缓存）→ null。
+  ///
+  /// 拆成静态方法便于纯逻辑测试（widget 测试里真实磁盘 IO 不可靠）。
+  @visibleForTesting
+  static Future<File?> resolveLocalCover(String bookPath, String scopeKey) async {
+    final custom = await WebDavStore.loadCustomCover(bookPath, scopeKey: scopeKey);
+    if (custom != null) return File(custom);
+    final href = WebDavStore.loadCoverHref(bookPath, scopeKey: scopeKey);
+    if (href == null || href == WebDavStore.noCover) return null;
+    return WebDavCacheManager.cachedCoverFile(href, scopeKey: scopeKey);
+  }
+
+  /// 测试用：某个书库的某本书是否被记成「封面取不到」。
+  @visibleForTesting
+  static bool isCoverFailed(String scopeKey, String bookPath) =>
+      _BookCoverState._failed.contains('$scopeKey|$bookPath');
+
+  /// 测试用：直接写入失败集合（widget 测试里真实网络/磁盘 IO 不可靠）。
+  @visibleForTesting
+  static void markCoverFailed(String scopeKey, String bookPath) =>
+      _BookCoverState._failed.add('$scopeKey|$bookPath');
 
   @override
   State<BookCover> createState() => _BookCoverState();
 }
 
 class _BookCoverState extends State<BookCover> {
-  /// 本次运行期里取不到封面的书。不记的话，列表每次滚到这本书都会重新发一次失败的请求。
+  /// 本次运行期里取不到封面的书（按 `scope|bookPath` 隔离）。不记的话，列表每次
+  /// 滚到这本书都会重新发一次失败的请求；不隔离的话，A 服务器失败会让 B 也不显示。
   static final Set<String> _failed = {};
 
-  /// 正在下载的封面，同一路径共用一个任务。
+  /// 正在下载的封面，同一路径共用一个任务（按 `scope|href` 隔离）。
   static final Map<String, Future<File?>> _inflight = {};
 
   File? _file;
@@ -585,6 +614,12 @@ class _BookCoverState extends State<BookCover> {
   /// 否则晚到的旧封面会盖到新书上。
   int _generation = 0;
 
+  String get _scopeKey => widget.scopeKey.isNotEmpty
+      ? widget.scopeKey
+      : (widget.config == null ? WebDavStore.currentScopeKey : WebDavApi(widget.config!).scopeKey);
+
+  String get _coverKey => '$_scopeKey|${widget.bookPath}';
+
   @override
   void initState() {
     super.initState();
@@ -594,10 +629,13 @@ class _BookCoverState extends State<BookCover> {
   @override
   void didUpdateWidget(covariant BookCover oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final customRev = WebDavStore.customCoverVersionOf(widget.bookPath);
-    if (oldWidget.bookPath != widget.bookPath || customRev != _customRev) {
+    final customRev = WebDavStore.customCoverVersionOf(widget.bookPath, scopeKey: _scopeKey);
+    final scopeChanged = oldWidget.scopeKey != widget.scopeKey || oldWidget.config?.baseUrl != widget.config?.baseUrl;
+    if (oldWidget.bookPath != widget.bookPath || scopeChanged || customRev != _customRev) {
       _file = null;
       _started = false;
+      // 旧书/旧书库还在飞的加载结果直接作废。
+      _generation++;
       _start();
     }
   }
@@ -606,7 +644,7 @@ class _BookCoverState extends State<BookCover> {
     if (_started) return;
     _started = true;
     final generation = ++_generation;
-    _customRev = WebDavStore.customCoverVersionOf(widget.bookPath);
+    _customRev = WebDavStore.customCoverVersionOf(widget.bookPath, scopeKey: _scopeKey);
     unawaited(_loadLocal(generation));
   }
 
@@ -614,18 +652,18 @@ class _BookCoverState extends State<BookCover> {
 
   Future<void> _loadLocal(int generation) async {
     // 用户亲手选的封面优先级最高（自定义封面是用户数据，不依赖服务器和刮削）。
-    final customPath = await WebDavStore.loadCustomCover(widget.bookPath);
+    final customPath = await WebDavStore.loadCustomCover(widget.bookPath, scopeKey: _scopeKey);
     if (!_isCurrent(generation)) return;
     if (customPath != null) {
       setState(() => _file = File(customPath));
       return;
     }
-    final saved = WebDavStore.loadCoverHref(widget.bookPath);
+    final saved = WebDavStore.loadCoverHref(widget.bookPath, scopeKey: _scopeKey);
     if (saved == null) {
       // 还不知道这本书的目录里有没有图：限流后台查一次并记下来。
       _CoverQueue.run(() async {
         if (!_isCurrent(generation)) return;
-        final href = await _resolveHref();
+        final href = await _resolveHref(generation);
         if (href != null && _isCurrent(generation)) await _loadHref(href, generation);
       });
       return;
@@ -634,21 +672,21 @@ class _BookCoverState extends State<BookCover> {
   }
 
   Future<void> _loadHref(String href, int generation) async {
-    if (href == WebDavStore.noCover || _failed.contains(widget.bookPath)) return;
-    final file = await WebDavCacheManager.cachedCoverFile(href);
+    if (href == WebDavStore.noCover || _failed.contains(_coverKey)) return;
+    final file = await WebDavCacheManager.cachedCoverFile(href, scopeKey: _scopeKey);
     if (!_isCurrent(generation)) return;
     if (file != null) {
       setState(() => _file = file);
       return;
     }
-    final bookPath = widget.bookPath;
+    final coverKey = _coverKey;
     final config = widget.config;
     _CoverQueue.run(() async {
       if (!_isCurrent(generation)) return;
-      final saved = await _fetchCover(config, href);
+      final saved = await _fetchCover(config, href, _scopeKey);
       if (!_isCurrent(generation)) return;
       if (saved == null) {
-        _failed.add(bookPath);
+        _failed.add(coverKey);
         return;
       }
       setState(() => _file = saved);
@@ -656,9 +694,12 @@ class _BookCoverState extends State<BookCover> {
   }
 
   /// 取封面字节并落盘；失败返回 null。
-  static Future<File?> _fetchCover(WebDavConfig? config, String href) {
+  static Future<File?> _fetchCover(WebDavConfig? config, String href, String scopeKey) {
     // 同一相对路径在两家服务器上是两张不同的图：在途任务按书库隔离。
-    final key = config == null ? href : '${WebDavApi(config).scopeKey}|$href';
+    final resolvedScope = scopeKey.isNotEmpty
+        ? scopeKey
+        : (config == null ? WebDavStore.currentScopeKey : WebDavApi(config).scopeKey);
+    final key = '$resolvedScope|$href';
     final pending = _inflight[key];
     if (pending != null) return pending;
     final future = () async {
@@ -666,7 +707,7 @@ class _BookCoverState extends State<BookCover> {
         if (config == null) return null;
         final bytes = await WebDavApi(config).downloadBytes(href, maxBytes: 6 * 1024 * 1024);
         if (bytes == null) return null;
-        return await WebDavCacheManager.saveCoverBytes(href, bytes);
+        return await WebDavCacheManager.saveCoverBytes(href, bytes, scopeKey: resolvedScope);
       } finally {
         _inflight.remove(key);
       }
@@ -676,17 +717,17 @@ class _BookCoverState extends State<BookCover> {
   }
 
   /// 列一次书目录，找出封面文件并把结果（包括「没有封面」）记住。
-  Future<String?> _resolveHref() async {
+  Future<String?> _resolveHref(int generation) async {
     final config = widget.config;
     final bookPath = widget.bookPath;
     if (config == null) return null;
     try {
       final entries = await WebDavDirCache.list(WebDavApi(config), bookPath);
       final cover = WebDavPlayback.pickCoverEntry(entries);
-      WebDavStore.saveCoverHref(bookPath, cover?.hrefPath ?? WebDavStore.noCover);
+      WebDavStore.saveCoverHref(bookPath, cover?.hrefPath ?? WebDavStore.noCover, scopeKey: _scopeKey);
       return cover?.hrefPath;
     } catch (e) {
-      _failed.add(bookPath);
+      if (_isCurrent(generation)) _failed.add(_coverKey);
       return null;
     }
   }
@@ -1010,7 +1051,7 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
       return;
     }
     WebDavPlayback.noteUserPlay();
-    unawaited(PlayerUtils.play());
+    PlayerUtils.startPlayback();
   }
 
   @override

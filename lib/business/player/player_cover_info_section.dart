@@ -1,3 +1,5 @@
+import 'package:echoread/business/webdav/webdav_metadata.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
 import 'package:audio_service/audio_service.dart';
 import 'package:easy_localization/easy_localization.dart';
@@ -75,19 +77,24 @@ class _PlayerCoverInfoSectionState extends State<PlayerCoverInfoSection>
     final item = widget.mediaItem;
     final trackName = playerTrackName(item);
     final albumName = (item?.album?.trim().isNotEmpty ?? false) ? item!.album!.trim() : 'fallback.unknown_album'.tr();
-    final coverUrl = item?.artUri?.toString() ?? '';
+    // 封面统一走书架同一条解析链（自定义 → 刮削 → 书目录 → 占位）：
+    // MediaItem.artUri 只保存了「当时解析到的地址」，常为空或指向上一本书。
+    final extras = item?.extras;
+    final bookPath = extras?['webdavBookPath'] as String? ?? '';
+    final scopeKey = extras?['webdavScopeKey'] as String? ?? '';
+    final config = bookPath.isEmpty ? null : WebDavStore.loadConfig();
+    final meta = bookPath.isEmpty ? null : WebDavMetadata.display(bookPath, albumName);
 
-    final Widget cover = coverUrl.isEmpty
+    final Widget cover = bookPath.isEmpty
         ? CoverPlaceholder(label: albumName, iconSize: 76)
-        : Image.network(
-            coverUrl,
-            // WebDAV 上的封面要带认证头才取得到。
-            headers: item?.artHeaders,
-            // 播放页封面最大约 400dp：按 900px 解码，高清屏也够用。
-            cacheWidth: 900,
-            fit: BoxFit.cover,
-            gaplessPlayback: true,
-            errorBuilder: (_, _, _) => CoverPlaceholder(label: albumName, iconSize: 76),
+        : BookCover(
+            bookPath: bookPath,
+            config: config,
+            metaCoverUrl: meta?.coverUrl ?? '',
+            label: albumName,
+            scopeKey: scopeKey,
+            radius: 24,
+            iconSize: 76,
           );
 
     return Column(

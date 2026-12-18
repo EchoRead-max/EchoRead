@@ -190,13 +190,22 @@ void main() {
       expect(wrong.useCache, isFalse);
       final right = planLaunch(
         progress: null,
-        cached: cached,
+        cached: files,
         cacheTotal: 4,
         cacheComplete: true,
         offline: false,
       );
       expect(right.useCache, isTrue);
       expect(right.partial, isFalse);
+      // 不盲信 complete=true：本地条目数和总对不上时仍要联网取完整清单。
+      final lying = planLaunch(
+        progress: null,
+        cached: cached,
+        cacheTotal: 4,
+        cacheComplete: true,
+        offline: false,
+      );
+      expect(lying.useCache, isFalse);
     });
 
     test('没网又什么都没缓存：让调用方去试网络，试不通就没得播', () {

@@ -49,7 +49,7 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
         unawaited(PlayerUtils.pause());
       } else {
         WebDavPlayback.noteUserPlay();
-        unawaited(PlayerUtils.play());
+        PlayerUtils.startPlayback();
       }
       return;
     }
@@ -57,12 +57,12 @@ class _PlayerQueueSheetState extends State<PlayerQueueSheet> {
     if (WebDavPlayback.isCurrentSource) {
       // WebDAV 的书：出错后的队列是空的，直接 seek 不起作用，交给它判断要不要重新载入。
       WebDavPlayback.seekTo(index).then((_) {
-        if (!player.playing) unawaited(PlayerUtils.play());
+        if (!player.playing) PlayerUtils.startPlayback();
       });
       return;
     }
     unawaited(PlayerUtils.seek(Duration.zero, index: index));
-    if (!player.playing) unawaited(PlayerUtils.play());
+    if (!player.playing) PlayerUtils.startPlayback();
   }
 
   @override

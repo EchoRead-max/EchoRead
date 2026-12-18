@@ -4,9 +4,12 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+// StreamAudioResponse 是 just_audio 的实验接口，与源文件同样的豁免。
+// ignore_for_file: experimental_member_use
 import 'package:echoread/business/webdav/webdav_audio_source.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:just_audio/just_audio.dart';
 
 /// 大文件窗口化取数回归：
 /// 播放器的初始 Range 是「到文件尾」的开放区间，如果照单全收会把整本书
@@ -23,14 +26,21 @@ void main() {
 
   late HttpServer server;
   final receivedRanges = <String?>[];
+  final receivedIfRange = <String?>[];
   var ignoreRange = false;
+  String? badRangeMode;
+  double writeFraction = 1.0;
 
   setUp(() async {
     receivedRanges.clear();
+    receivedIfRange.clear();
     ignoreRange = false;
+    badRangeMode = null;
+    writeFraction = 1.0;
     server = await HttpServer.bind('127.0.0.1', 0);
     server.listen((request) async {
       receivedRanges.add(request.headers.value('range'));
+      receivedIfRange.add(request.headers.value('if-range'));
       if (ignoreRange) {
         request.response.statusCode = 200;
         request.response.contentLength = body.length;
@@ -47,10 +57,21 @@ void main() {
           : min(int.parse(match.group(2)!), body.length - 1);
       final slice = body.sublist(start, endInclusive + 1);
       request.response.statusCode = 206;
-      request.response.headers.set('content-range', 'bytes $start-$endInclusive/${body.length}');
+      final claimedStart = badRangeMode == 'start' ? 0 : start;
+      final claimedEnd = badRangeMode == 'end' ? endInclusive + 8 : endInclusive;
+      request.response.headers.set('content-range', 'bytes $claimedStart-$claimedEnd/${body.length}');
       request.response.contentLength = slice.length;
-      request.response.add(slice);
-      await request.response.close();
+      if (writeFraction < 1.0) {
+        final count = (slice.length * writeFraction).floor();
+        request.response.add(slice.sublist(0, count));
+      } else {
+        request.response.add(slice);
+      }
+      try {
+        await request.response.close();
+      } catch (_) {
+        // 故意少写：HttpServer 会在 close 时抱怨，客户端收到的短流才是测试目标。
+      }
     });
   });
 
@@ -58,7 +79,7 @@ void main() {
     await server.close(force: true);
   });
 
-  WebDavStreamAudioSource source() => WebDavStreamAudioSource(
+  WebDavStreamAudioSource source({String etag = '', String lastModified = ''}) => WebDavStreamAudioSource(
         config: WebDavConfig(
           scheme: WebDavConfig.schemeHttp,
           host: '127.0.0.1',
@@ -73,8 +94,8 @@ void main() {
           name: 'big.mp3',
           isCollection: false,
           contentLength: body.length,
-          etag: '',
-          lastModified: '',
+          etag: etag,
+          lastModified: lastModified,
         ),
       );
 
@@ -84,6 +105,16 @@ void main() {
       total += chunk.length;
     }
     return total;
+  }
+
+  Future<WebDavSourceException> catches(Future<Object?> future) async {
+    try {
+      final result = await future;
+      if (result is StreamAudioResponse) await drain(result.stream);
+    } on WebDavSourceException catch (e) {
+      return e;
+    }
+    throw StateError('expected WebDavSourceException');
   }
 
   test('初始开放区间被裁到窗口：服务器只收到 8MB 请求，返回带全长', () async {
@@ -116,5 +147,45 @@ void main() {
     final res = await source().request(tailStart, null);
     expect(res.contentLength, 100);
     expect(await drain(res.stream), 100);
+  });
+
+  test('206 起点和请求不一致：立即失败，不交给播放器', () async {
+    badRangeMode = 'start';
+    final e = await catches(source().request(1024, 2048));
+    expect(e.type, WebDavSourceExceptionType.invalidRange);
+  });
+
+  test('206 终点超出请求窗口：立即失败', () async {
+    badRangeMode = 'end';
+    final e = await catches(source().request(0, 1024));
+    expect(e.type, WebDavSourceExceptionType.invalidRange);
+  });
+
+  test('206 实际字节不足（短读）：流报 incomplete', () async {
+    writeFraction = 0.5;
+    final e = await catches(source().request(0, 1024));
+    expect(e.type, WebDavSourceExceptionType.incomplete);
+  });
+
+  test('200 从 0 顺序读取允许；超过 2 个窗口的偏移报 seekUnsupported', () async {
+    ignoreRange = true;
+    final res = await source().request(0, 1024);
+    expect(res.offset, 0);
+    expect(await drain(res.stream), 1024);
+
+    final e = await catches(source().request(3 * 8 * 1024 * 1024, null));
+    expect(e.type, WebDavSourceExceptionType.seekUnsupported);
+  });
+
+  test('强验证器下服务器忽略 Range 回 200：判为版本变化，不拼接', () async {
+    ignoreRange = true;
+    final e = await catches(source(etag: '"v1"').request(1024 * 1024, null));
+    expect(e.type, WebDavSourceExceptionType.versionChanged);
+  });
+
+  test('弱 ETag 不发 If-Range', () async {
+    final res = await source(etag: 'W/"weak"').request(1024, 2048);
+    expect(await drain(res.stream), 1024);
+    expect(receivedIfRange.single, isNull, reason: '弱 ETag 不能作为强 If-Range');
   });
 }

@@ -8,8 +8,171 @@ import 'dart:math' as math;
 import 'package:echoread/business/utils/log_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
+import 'package:easy_localization/easy_localization.dart';
 import 'package:http/http.dart' as http;
 import 'package:just_audio/just_audio.dart';
+
+/// 音频窗口/版本校验失败的类型。
+///
+/// 这些错误不能当成「成功但短」的音频交给播放器：必须让 errorStream 收到，
+/// 由 [WebDavPlayback.handleError] 触发重新载入。
+enum WebDavSourceExceptionType {
+  /// 206 的起点/终点/总长和请求窗口对不上。
+  invalidRange,
+
+  /// Content-Length 声明长度和 Content-Range 不一致，或实际字节数超出。
+  lengthMismatch,
+
+  /// 实际收到的字节数少于声明（断流/短读）。
+  incomplete,
+
+  /// 同文件后续窗口的验证器/总长/内容类型和首次锁定值不一致。
+  versionChanged,
+
+  /// 服务器忽略 Range 且起始偏移太大，无法在不下载整文件的情况下定位。
+  seekUnsupported,
+}
+
+class WebDavSourceException implements Exception {
+  const WebDavSourceException(this.type, {this.detail = ''});
+
+  final WebDavSourceExceptionType type;
+  final String detail;
+
+  @override
+  String toString() => switch (type) {
+        WebDavSourceExceptionType.seekUnsupported => 'webdav.err_seek_unsupported'.tr(),
+        WebDavSourceExceptionType.versionChanged => 'webdav.err_source_changed'.tr(),
+        _ => 'webdav.err_playback_source'.tr(),
+      };
+}
+
+/// 首次响应锁定的验证器类型。弱 ETag 不作为强验证器（不能用于 If-Range）。
+enum AudioValidatorType { strongEtag, strongLastModified, weak, none }
+
+/// 一个音频源锁定的版本信息：后续窗口必须与它一致，否则不得拼接。
+class AudioSourceVersion {
+  const AudioSourceVersion({
+    this.etag = '',
+    this.lastModified = '',
+    this.total,
+    this.contentType = '',
+    this.validatorType = AudioValidatorType.none,
+  });
+
+  final String etag;
+  final String lastModified;
+  final int? total;
+  final String contentType;
+  final AudioValidatorType validatorType;
+
+  factory AudioSourceVersion.fromHeaders(
+    Map<String, String> headers, {
+    int? total,
+    required String contentType,
+  }) {
+    final rawEtag = headers['etag']?.trim() ?? '';
+    // W/"..." 是弱验证器：不能当强 If-Range，也不参与强一致性匹配。
+    final strongEtag = rawEtag.startsWith('W/') ? '' : rawEtag;
+    final lastModified = headers['last-modified']?.trim() ?? '';
+    final type = strongEtag.isNotEmpty
+        ? AudioValidatorType.strongEtag
+        : (lastModified.isNotEmpty ? AudioValidatorType.strongLastModified : (rawEtag.isNotEmpty ? AudioValidatorType.weak : AudioValidatorType.none));
+    return AudioSourceVersion(
+      etag: strongEtag,
+      lastModified: lastModified,
+      total: total,
+      contentType: contentType,
+      validatorType: type,
+    );
+  }
+
+  /// If-Range 只能带强验证器；弱 ETag/缺失时返回 null，让服务器自行判断。
+  String? get ifRangeValue => switch (validatorType) {
+        AudioValidatorType.strongEtag => etag,
+        AudioValidatorType.strongLastModified => lastModified,
+        AudioValidatorType.weak || AudioValidatorType.none => null,
+      };
+
+  /// 后续响应和锁定版本的差异；null 表示一致或无法证明（按同进程弱一致继续）。
+  String? difference(AudioSourceVersion next) {
+    if (total != null && next.total != null && total != next.total) return 'total';
+    if (contentType.isNotEmpty && next.contentType.isNotEmpty && contentType != next.contentType) {
+      return 'content-type';
+    }
+    if (validatorType == AudioValidatorType.strongEtag && next.validatorType == AudioValidatorType.strongEtag) {
+      return etag == next.etag ? null : 'etag';
+    }
+    if (validatorType == AudioValidatorType.strongLastModified &&
+        next.validatorType == AudioValidatorType.strongLastModified) {
+      return lastModified == next.lastModified ? null : 'last-modified';
+    }
+    // 一侧有强验证器、另一侧没有（或只有弱 ETag）：无法证明同一版本，
+    // 不声称强一致，但也不能据此判定变化。
+    return null;
+  }
+}
+
+/// 一次 206 窗口的请求/响应数据，供校验器判断是否可以交给播放器。
+class AudioWindow {
+  const AudioWindow({
+    required this.requestedStart,
+    required this.requestedEndInclusive,
+    required this.responseStart,
+    required this.responseEndInclusive,
+    required this.total,
+    this.declaredLength,
+    this.receivedBytes,
+  });
+
+  final int requestedStart;
+  final int requestedEndInclusive;
+  final int responseStart;
+  final int responseEndInclusive;
+  final int? total;
+  final int? declaredLength;
+  final int? receivedBytes;
+
+  int get expectedBytes => responseEndInclusive - responseStart + 1;
+
+  /// 校验范围/长度；通过返回 null，否则返回具体错误。
+  WebDavSourceException? validate() {
+    if (responseStart != requestedStart) {
+      return WebDavSourceException(
+        WebDavSourceExceptionType.invalidRange,
+        detail: 'start $responseStart != $requestedStart',
+      );
+    }
+    if (responseEndInclusive < responseStart || responseEndInclusive > requestedEndInclusive) {
+      return WebDavSourceException(
+        WebDavSourceExceptionType.invalidRange,
+        detail: 'end $responseEndInclusive outside $requestedStart-$requestedEndInclusive',
+      );
+    }
+    final value = total;
+    if (value == null || value <= responseEndInclusive) {
+      return WebDavSourceException(
+        WebDavSourceExceptionType.invalidRange,
+        detail: 'total $value <= end $responseEndInclusive',
+      );
+    }
+    final declared = declaredLength;
+    if (declared != null && declared != expectedBytes) {
+      return WebDavSourceException(
+        WebDavSourceExceptionType.lengthMismatch,
+        detail: 'declared $declared != $expectedBytes',
+      );
+    }
+    final received = receivedBytes;
+    if (received != null && received != expectedBytes) {
+      return WebDavSourceException(
+        received < expectedBytes ? WebDavSourceExceptionType.incomplete : WebDavSourceExceptionType.lengthMismatch,
+        detail: 'received $received != $expectedBytes',
+      );
+    }
+    return null;
+  }
+}
 
 /// 通过应用自己的安全网络层给 just_audio 供流。
 ///
@@ -28,7 +191,9 @@ class WebDavStreamAudioSource extends StreamAudioSource {
   final WebDavConfig config;
   final WebDavEntry entry;
 
-  static const Duration _stallTimeout = Duration(seconds: 45);
+  /// 网络活动超时：这么久收不到任何数据才认为连接死了。播放器输出端停住
+  /// （AVPlayer 缓冲满/暂停）不会触发它——输出停滞不是网络停滞，不能误杀。
+  static const Duration _networkTimeout = Duration(seconds: 45);
 
   /// 单次向服务器请求的窗口大小。播放器的初始 Range 是「从当前位置到文件尾」
   /// 的开放区间，照单全收的话整本书都会被拉进 just_audio 本地代理的内存：
@@ -38,22 +203,49 @@ class WebDavStreamAudioSource extends StreamAudioSource {
   /// Content-Range 知道全长后会自己按需发起后续 Range。
   static const int _windowBytes = 8 * 1024 * 1024;
 
+  /// 服务器忽略 Range 返回 200 时最多允许从文件头跳过这么多字节（2 个窗口）。
+  /// 再大就不值得等：直接报 seekUnsupported，让用户看到明确原因。
+  static const int _maxSkipBytes = 2 * _windowBytes;
+
+  /// 首次响应锁定的版本（强 ETag/Last-Modified、总长、内容类型）。
+  /// 后续窗口必须与它一致，否则不得拼接不同版本。
+  AudioSourceVersion? _version;
+
+  /// If-Range 的初值：服务器目录里给的强验证器；弱 ETag 不能当强 If-Range。
+  String? get _entryIfRange {
+    final etag = entry.etag.trim();
+    if (etag.isNotEmpty && !etag.startsWith('W/')) return etag;
+    return entry.lastModified.trim().isEmpty ? null : entry.lastModified.trim();
+  }
+
   @override
   Future<StreamAudioResponse> request([int? start, int? end]) async {
     final from = start ?? 0;
+    if (from < 0) {
+      throw const WebDavSourceException(WebDavSourceExceptionType.invalidRange, detail: 'negative start');
+    }
     // just_audio 传进来的 end 是排他端（endEx）。
     final lastInclusive = end == null ? null : end - 1;
-    final serverLast = lastInclusive == null
+    final requestedEnd = lastInclusive == null
         ? from + _windowBytes - 1
         : math.min(lastInclusive, from + _windowBytes - 1);
-    final range = 'bytes=$from-$serverLast';
-    final validator = entry.etag.isNotEmpty ? entry.etag : entry.lastModified;
+    if (requestedEnd < from) {
+      throw WebDavSourceException(
+        WebDavSourceExceptionType.invalidRange,
+        detail: 'empty window $from-$requestedEnd',
+      );
+    }
+    final range = 'bytes=$from-$requestedEnd';
+    // 同文件后续窗口用锁定的强验证器；首个窗口用目录里的强验证器。
+    final ifRange = from > 0 ? (_version?.ifRangeValue ?? _entryIfRange) : null;
     final http.StreamedResponse response;
     try {
       response = await WebDavApi(config).getWithRedirects(
         entry.hrefPath,
         range: range,
-        ifRange: from > 0 && validator.isNotEmpty ? validator : null,
+        ifRange: ifRange,
+        // 让服务器别压缩音频：Content-Length 才和 Content-Range 对得上。
+        extraHeaders: const {'Accept-Encoding': 'identity'},
       );
     } catch (e) {
       LogUtils.loge('WEBDAV', 'audio source GET ${entry.hrefPath} failed: $e');
@@ -67,40 +259,96 @@ class WebDavStreamAudioSource extends StreamAudioSource {
         final header = response.headers['content-range'];
         final parsed = header == null ? null : _parseContentRange(header);
         if (parsed == null) {
-          throw WebDavException('webdav.err_playback_source', statusCode: status);
+          throw WebDavSourceException(
+            WebDavSourceExceptionType.invalidRange,
+            detail: 'bad content-range "$header"',
+          );
         }
-        if (parsed.start != from) {
-          throw WebDavException('webdav.err_playback_source', statusCode: status);
-        }
+        final window = AudioWindow(
+          requestedStart: from,
+          requestedEndInclusive: requestedEnd,
+          responseStart: parsed.start,
+          responseEndInclusive: parsed.end,
+          total: parsed.total,
+          declaredLength: response.contentLength,
+        );
+        final invalid = window.validate();
+        if (invalid != null) throw invalid;
+        final version = AudioSourceVersion.fromHeaders(
+          response.headers,
+          total: parsed.total,
+          contentType: contentType,
+        );
+        _checkVersion(version, total: parsed.total);
+        final expected = window.expectedBytes;
         return StreamAudioResponse(
           sourceLength: parsed.total,
-          contentLength: parsed.end - parsed.start + 1,
+          contentLength: expected,
           offset: parsed.start,
           contentType: contentType,
-          stream: response.stream.timeout(_stallTimeout),
+          stream: _checkedStream(response, expected).timeout(_networkTimeout),
         );
       }
       if (status != 200) {
         throw WebDavException('webdav.err_playback_source', statusCode: status);
       }
 
-      // 服务器忽略了 Range、回了整个文件：只裁出本窗口要的字节并掐断连接，
-      // 不能把整本书拉进代理内存，也不能把文件头当成请求起点交给播放器
-      // （否则拖动进度后听到的是错位内容）。
+      // 服务器忽略了 Range、回了整个文件。
+      // 发过 If-Range 还回 200：服务器上的文件已经换版本了，不能把新文件头
+      // 当成旧文件的后续字节交出去。
+      if (from > 0 && ifRange != null) {
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.versionChanged,
+          detail: 'If-Range ignored at $from',
+        );
+      }
+      // 从文件头开始顺序读：允许。中途拖动后想跳过一大段：只允许有限跳过，
+      // 再大就是不支持高效定位，明确失败而不是先下几百 MB。
+      if (from > _maxSkipBytes) {
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.seekUnsupported,
+          detail: 'from $from > $_maxSkipBytes',
+        );
+      }
       final total = response.contentLength ?? entry.contentLength;
       if (total == null || total <= from) {
-        throw WebDavException('webdav.err_playback_source', statusCode: status);
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.invalidRange,
+          detail: 'total $total <= from $from',
+        );
       }
-      final take = math.min(serverLast, total - 1) - from + 1;
+      final declared = response.contentLength;
+      if (declared != null && declared != total) {
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.lengthMismatch,
+          detail: '200 length $declared != total $total',
+        );
+      }
+      if (entry.contentLength != null && entry.contentLength! > 0 && entry.contentLength != total) {
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.versionChanged,
+          detail: 'listed ${entry.contentLength} != 200 total $total',
+        );
+      }
+      final take = math.min(requestedEnd, total - 1) - from + 1;
       if (take <= 0) {
-        throw WebDavException('webdav.err_playback_source', statusCode: status);
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.invalidRange,
+          detail: 'take $take',
+        );
       }
+      final version = AudioSourceVersion.fromHeaders(
+        response.headers,
+        total: total,
+        contentType: contentType,
+      );
+      _checkVersion(version, total: total);
       return StreamAudioResponse(
         sourceLength: total,
         contentLength: take,
         offset: from,
         contentType: contentType,
-        stream: _slice(response, from, take).timeout(_stallTimeout),
+        stream: _slice(response, from, take).timeout(_networkTimeout),
       );
     } catch (e) {
       WebDavApi.closeBody(response);
@@ -108,27 +356,107 @@ class WebDavStreamAudioSource extends StreamAudioSource {
     }
   }
 
+  /// 首次响应锁定版本；后续窗口比较总长/强验证器/内容类型。
+  void _checkVersion(AudioSourceVersion next, {required int? total}) {
+    final locked = _version;
+    if (locked == null) {
+      // 目录里登记过的大小也是版本的一部分：对不上说明服务器文件换过了。
+      final listed = entry.contentLength;
+      if (listed != null && listed > 0 && total != null && listed != total) {
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.versionChanged,
+          detail: 'listed $listed != response total $total',
+        );
+      }
+      _version = next;
+      return;
+    }
+    final difference = locked.difference(next);
+    if (difference != null) {
+      throw WebDavSourceException(
+        WebDavSourceExceptionType.versionChanged,
+        detail: difference,
+      );
+    }
+  }
+
+  /// 逐块核对实际字节数：短读报 incomplete，超长报 lengthMismatch，
+  /// 绝不把「成功但短/多」的流交给播放器。
+  static Stream<List<int>> _checkedStream(http.StreamedResponse response, int expected) async* {
+    var received = 0;
+    try {
+      try {
+        await for (final chunk in response.stream) {
+          if (chunk.isEmpty) continue;
+          if (received + chunk.length > expected) {
+            throw WebDavSourceException(
+              WebDavSourceExceptionType.lengthMismatch,
+              detail: 'received > $expected',
+            );
+          }
+          received += chunk.length;
+          yield chunk;
+        }
+      } catch (e) {
+        // 连接中途断开（HTTP 层异常）同样是短读：统一成可识别的播放源错误。
+        if (e is WebDavSourceException) rethrow;
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.incomplete,
+          detail: '$e',
+        );
+      }
+      if (received != expected) {
+        throw WebDavSourceException(
+          received < expected ? WebDavSourceExceptionType.incomplete : WebDavSourceExceptionType.lengthMismatch,
+          detail: 'received $received != $expected',
+        );
+      }
+    } finally {
+      WebDavApi.closeBody(response);
+    }
+  }
+
   /// 丢掉前 [skip] 字节，最多输出 [take] 字节；取完就掐断底层连接
-  /// （不再继续拉文件剩余部分）。
+  /// （不再继续拉文件剩余部分）。跳过没完成/剩余没取满都算失败。
   static Stream<List<int>> _slice(http.StreamedResponse response, int skip, int take) async* {
     var toSkip = skip;
     var remaining = take;
     try {
-      await for (final chunk in response.stream) {
-        var data = chunk;
-        if (toSkip > 0) {
-          if (data.length <= toSkip) {
-            toSkip -= data.length;
-            continue;
+      try {
+        await for (final chunk in response.stream) {
+          var data = chunk;
+          if (toSkip > 0) {
+            if (data.length <= toSkip) {
+              toSkip -= data.length;
+              continue;
+            }
+            data = data.sublist(toSkip);
+            toSkip = 0;
           }
-          data = data.sublist(toSkip);
-          toSkip = 0;
+          if (data.length > remaining) data = data.sublist(0, remaining);
+          if (data.isEmpty) continue;
+          remaining -= data.length;
+          yield data;
+          if (remaining <= 0) break;
         }
-        if (data.length > remaining) data = data.sublist(0, remaining);
-        if (data.isEmpty) continue;
-        remaining -= data.length;
-        yield data;
-        if (remaining <= 0) break;
+      } catch (e) {
+        if (e is WebDavSourceException) rethrow;
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.incomplete,
+          detail: '$e',
+        );
+      }
+      if (toSkip > 0) {
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.incomplete,
+          detail: 'could not skip $skip (left $toSkip)',
+        );
+      }
+      if (remaining > 0) {
+        throw WebDavSourceException(
+          WebDavSourceExceptionType.incomplete,
+          detail: 'slice ended with $remaining bytes missing',
+        );
       }
     } finally {
       WebDavApi.closeBody(response);

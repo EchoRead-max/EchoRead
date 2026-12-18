@@ -1,7 +1,5 @@
-import 'dart:async';
 import 'dart:io';
 
-import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_audio_source.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -121,7 +119,8 @@ void main() {
     final source = WebDavStreamAudioSource(config: config, entry: entry());
     expect(
       () => source.request(0, 4),
-      throwsA(isA<WebDavException>()),
+      throwsA(isA<WebDavSourceException>()
+          .having((e) => e.type, 'type', WebDavSourceExceptionType.invalidRange)),
     );
   });
 }

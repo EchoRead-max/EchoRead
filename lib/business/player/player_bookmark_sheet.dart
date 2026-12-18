@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_bookmarks.dart';
+import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
 import 'package:echoread/main.dart';
@@ -20,20 +21,27 @@ class PlayerBookmarkSheet extends StatefulWidget {
 }
 
 class _PlayerBookmarkSheetState extends State<PlayerBookmarkSheet> {
-  String? _bookPath;
+  /// 打开面板时正在播的那本书的身份（书库 + 路径）。两台服务器同路径同集数
+  /// 的书不能共用面板状态/书签列表。
+  BookIdentity? _identity;
   List<WebDavBookmark> _bookmarks = const [];
+
+  String? get _bookPath => _identity?.bookPath;
 
   @override
   void initState() {
     super.initState();
-    _bookPath = WebDavPlayback.nowPlaying()?.bookPath;
-    if (_bookPath != null) _bookmarks = WebDavBookmarks.load(_bookPath!);
+    _identity = WebDavPlayback.nowPlaying()?.identity;
+    final bookPath = _bookPath;
+    if (bookPath != null) _bookmarks = WebDavBookmarks.load(bookPath);
   }
 
   void _addHere() {
     final now = WebDavPlayback.nowPlaying();
     final position = player.position.inMilliseconds / 1000.0;
-    if (now == null || _bookPath == null) {
+    // 书库也要对上：面板打开后用户切到另一台服务器的同路径书，不能把书签
+    // 加进旧书库。
+    if (now == null || _identity == null || !WebDavPlayback.isPlaying(_identity!)) {
       // 不是在播 WebDAV 的书（或根本没在播）：明确提示，别让按钮点了没反应。
       ToastUtils.showError(context, 'webdav.bookmark_need_webdav'.tr());
       return;
@@ -55,13 +63,12 @@ class _PlayerBookmarkSheetState extends State<PlayerBookmarkSheet> {
       createdAt: DateTime.now(),
     );
     WebDavBookmarks.add(bookmark);
-    setState(() => _bookmarks = WebDavBookmarks.load(_bookPath!));
+    setState(() => _bookmarks = WebDavBookmarks.load(now.bookPath));
     ToastUtils.showSuccess(context, 'webdav.bookmark_added'.tr());
   }
 
   Future<void> _jumpTo(WebDavBookmark bookmark) async {
-    final now = WebDavPlayback.nowPlaying();
-    if (now == null || now.bookPath != _bookPath) {
+    if (_identity == null || !WebDavPlayback.isPlaying(_identity!)) {
       if (mounted) ToastUtils.showError(context, 'webdav.play_failed'.tr());
       return;
     }
@@ -80,7 +87,7 @@ class _PlayerBookmarkSheetState extends State<PlayerBookmarkSheet> {
       return;
     }
     await WebDavPlayback.seekTo(index, position: bookmark.positionSeconds);
-    if (!player.playing) unawaited(PlayerUtils.play());
+    if (!player.playing) PlayerUtils.startPlayback();
     if (mounted) Navigator.of(context).pop();
   }
 
