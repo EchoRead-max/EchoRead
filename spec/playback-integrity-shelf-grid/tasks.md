@@ -171,8 +171,8 @@
 - [x] T055 鑷绗?16 杞細`flutter test` 鍏ㄩ噺杩炶窇 2 娆℃鏌?flake锛涗慨澶嶆墍鏈夊伓鍙戝け璐ワ紙鍚?cache/replay 鏃跺簭锛?- [x] T056 鑷绗?17 杞細`flutter analyze --no-fatal-infos` + i18n/encoding + 纭紪鐮侀鑹?璺緞浠呮瘮杈?鏈敤 import 娓呯悊
 - [x] T057 鑷绗?18 杞細鍏ㄩ噺娴嬭瘯 + 鍏抽敭娴嬭瘯瀛愰泦澶嶈窇锛涢€愰」鏍稿瀹¤ P1-1~13 楠屾敹鍦烘櫙
 - [x] T058 鑷绗?19 杞細鍏ㄩ噺 analyze/test锛涚‘璁ゆ棤 error/warning銆佹棤鏂板 P1 闂锛涜褰曞墿浣欓闄?- [x] T059 鑷绗?20 杞細鏈€缁?clean pass锛堣嫢绗?18/19 杞繛缁棤鏂伴棶棰樺彲鎻愬墠鏀舵暃锛夛紱纭 309+ 娴嬭瘯鍏ㄧ豢銆乮18n/encoding 閫氳繃
-- [ ] T060 鏈€缁堟湰鍦板洖褰掞細`flutter analyze --no-fatal-infos` + `flutter test` + `dart run tool/check_i18n.dart` + `dart run tool/check_encoding.dart`锛涚‘璁ゆ棤鏈彁浜ゆ剰澶栨枃浠?- [ ] T061 鎺ㄩ€佷笌 CI锛氭彁浜わ紙璇箟鍖栧垎缁勶級銆佹帹閫?`origin/main`锛堟棤 `[skip ci]`锛夈€乣gh run` 鐩戞帶 analyze/test/i18n/encoding/APK/鏈鍚?IPA 鍏ㄧ豢锛涘け璐ュ畾浣嶄慨澶嶉噸鎺紱涓嶅缓 tag/Release
-- [ ] T062 浜や粯鎶ュ憡锛氭渶缁?commit/run id/APK/IPA artifact 澶у皬锛?0 杞嚜妫€鎽樿锛涚‘璁?HTTP/Android/鑻辨枃/鏃㈡湁鍔熻兘淇濈暀銆佹棤鏂板 prefs 閿€佹棤 Release/tag
+- [x] T060 鏈€缁堟湰鍦板洖褰掞細`flutter analyze --no-fatal-infos` + `flutter test` + `dart run tool/check_i18n.dart` + `dart run tool/check_encoding.dart`锛涚‘璁ゆ棤鏈彁浜ゆ剰澶栨枃浠?- [x] T061 鎺ㄩ€佷笌 CI锛氭彁浜わ紙璇箟鍖栧垎缁勶級銆佹帹閫?`origin/main`锛堟棤 `[skip ci]`锛夈€乣gh run` 鐩戞帶 analyze/test/i18n/encoding/APK/鏈鍚?IPA 鍏ㄧ豢锛涘け璐ュ畾浣嶄慨澶嶉噸鎺紱涓嶅缓 tag/Release
+- [x] T062 浜や粯鎶ュ憡锛氭渶缁?commit/run id/APK/IPA artifact 澶у皬锛?0 杞嚜妫€鎽樿锛涚‘璁?HTTP/Android/鑻辨枃/鏃㈡湁鍔熻兘淇濈暀銆佹棤鏂板 prefs 閿€佹棤 Release/tag
 
 ---
 
