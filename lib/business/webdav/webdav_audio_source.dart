@@ -30,30 +30,16 @@ class WebDavStreamAudioSource extends StreamAudioSource {
 
   static const Duration _stallTimeout = Duration(seconds: 45);
 
-  /// 单次向服务器请求的窗口大小。播放器的初始 Range 是「从当前位置到文件尾」
-  /// 的开放区间，照单全收的话整本书都会被拉进 just_audio 本地代理的内存：
-  /// 大文件内存暴涨，且代理消费端（AVPlayer 缓冲满/暂停）一停止读取，
-  /// 停滞超时还会误判把流杀掉——这就是「大文件无法播放」的根因。
-  /// 改为按窗口取数：一次只取 8MB，代理只缓冲一个窗口，播放器按
-  /// Content-Range 知道全长后会自己按需发起后续 Range。
-  static const int _windowBytes = 8 * 1024 * 1024;
-
   @override
   Future<StreamAudioResponse> request([int? start, int? end]) async {
-    final from = start ?? 0;
-    // just_audio 传进来的 end 是排他端（endEx）。
-    final lastInclusive = end == null ? null : end - 1;
-    final serverLast = lastInclusive == null
-        ? from + _windowBytes - 1
-        : math.min(lastInclusive, from + _windowBytes - 1);
-    final range = 'bytes=$from-$serverLast';
+    final range = start == null ? null : 'bytes=$start-${end == null ? '' : end - 1}';
     final validator = entry.etag.isNotEmpty ? entry.etag : entry.lastModified;
     final http.StreamedResponse response;
     try {
       response = await WebDavApi(config).getWithRedirects(
         entry.hrefPath,
         range: range,
-        ifRange: from > 0 && validator.isNotEmpty ? validator : null,
+        ifRange: start != null && start > 0 && validator.isNotEmpty ? validator : null,
       );
     } catch (e) {
       LogUtils.loge('WEBDAV', 'audio source GET ${entry.hrefPath} failed: $e');
@@ -69,7 +55,8 @@ class WebDavStreamAudioSource extends StreamAudioSource {
         if (parsed == null) {
           throw WebDavException('webdav.err_playback_source', statusCode: status);
         }
-        if (parsed.start != from) {
+        final expectedStart = start ?? 0;
+        if (parsed.start != expectedStart) {
           throw WebDavException('webdav.err_playback_source', statusCode: status);
         }
         return StreamAudioResponse(
@@ -84,23 +71,29 @@ class WebDavStreamAudioSource extends StreamAudioSource {
         throw WebDavException('webdav.err_playback_source', statusCode: status);
       }
 
-      // 服务器忽略了 Range、回了整个文件：只裁出本窗口要的字节并掐断连接，
-      // 不能把整本书拉进代理内存，也不能把文件头当成请求起点交给播放器
-      // （否则拖动进度后听到的是错位内容）。
+      // 服务器忽略了 Range、回了整个文件：在 Dart 侧裁出请求的范围，不能把
+      // 文件头当成请求起点交给播放器（否则拖动进度后听到的是错位内容）。
       final total = response.contentLength ?? entry.contentLength;
-      if (total == null || total <= from) {
+      if (start == null || start == 0) {
+        return StreamAudioResponse(
+          sourceLength: total,
+          contentLength: total,
+          offset: start == null ? null : 0,
+          contentType: contentType,
+          stream: response.stream.timeout(_stallTimeout),
+        );
+      }
+      if (total == null || total <= start) {
         throw WebDavException('webdav.err_playback_source', statusCode: status);
       }
-      final take = math.min(serverLast, total - 1) - from + 1;
-      if (take <= 0) {
-        throw WebDavException('webdav.err_playback_source', statusCode: status);
-      }
+      final take = end == null ? total - start : math.min(end, total) - start;
+      if (take <= 0) throw WebDavException('webdav.err_playback_source', statusCode: status);
       return StreamAudioResponse(
         sourceLength: total,
         contentLength: take,
-        offset: from,
+        offset: start,
         contentType: contentType,
-        stream: _slice(response, from, take).timeout(_stallTimeout),
+        stream: _slice(response.stream.timeout(_stallTimeout), start, take),
       );
     } catch (e) {
       WebDavApi.closeBody(response);
@@ -108,30 +101,25 @@ class WebDavStreamAudioSource extends StreamAudioSource {
     }
   }
 
-  /// 丢掉前 [skip] 字节，最多输出 [take] 字节；取完就掐断底层连接
-  /// （不再继续拉文件剩余部分）。
-  static Stream<List<int>> _slice(http.StreamedResponse response, int skip, int take) async* {
+  /// 丢掉前 [skip] 字节，最多输出 [take] 字节。
+  static Stream<List<int>> _slice(Stream<List<int>> source, int skip, int take) async* {
     var toSkip = skip;
     var remaining = take;
-    try {
-      await for (final chunk in response.stream) {
-        var data = chunk;
-        if (toSkip > 0) {
-          if (data.length <= toSkip) {
-            toSkip -= data.length;
-            continue;
-          }
-          data = data.sublist(toSkip);
-          toSkip = 0;
+    await for (final chunk in source) {
+      var data = chunk;
+      if (toSkip > 0) {
+        if (data.length <= toSkip) {
+          toSkip -= data.length;
+          continue;
         }
-        if (data.length > remaining) data = data.sublist(0, remaining);
-        if (data.isEmpty) continue;
-        remaining -= data.length;
-        yield data;
-        if (remaining <= 0) break;
+        data = data.sublist(toSkip);
+        toSkip = 0;
       }
-    } finally {
-      WebDavApi.closeBody(response);
+      if (data.length > remaining) data = data.sublist(0, remaining);
+      if (data.isEmpty) continue;
+      remaining -= data.length;
+      yield data;
+      if (remaining <= 0) break;
     }
   }
 
