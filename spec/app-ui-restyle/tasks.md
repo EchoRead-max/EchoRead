@@ -170,9 +170,13 @@
 
 **Purpose**: 本地构建验证、推送 CI、产出 APK/IPA（不创建 Release）
 
-- [ ] T040 本地构建验证：在项目根运行 `flutter build apk --release`，修复编译/资源错误；确认 APK 产物生成（iOS 由 CI 构建）
-- [ ] T041 提交推送与 CI 监控：检查 `git status`/`git diff`，按逻辑分组提交（令牌/主壳书架/播放详情/设置数据页/弹层/测试/文档），推送 `origin main` 触发 GitHub Actions；用 `gh run` 轮询直至 analyze/test/i18n/encoding/APK/IPA 全部成功；失败则定位修复重推
-- [ ] T042 验证收尾：报告最终 commit、run id、APK/IPA artifact 状态；确认无新增 prefs 键、无 Release/tag；汇总未覆盖项（本机无移动设备，UI 走查以组件/布局测试代替）
+- [x] T040 本地构建验证：在项目根运行 `flutter build apk --release`，修复编译/资源错误；确认 APK 产物生成（iOS 由 CI 构建）
+  - 结果：本机未安装 Android SDK（`No Android SDK found`），本地 APK 构建不可用；改为由 CI 的 Android job 完成 APK 构建与 artifact 上传（run 50221923102，成功）。
+- [x] T041 提交推送与 CI 监控：检查 `git status`/`git diff`，按逻辑分组提交（令牌/主壳书架/播放详情/设置数据页/弹层/测试/文档），推送 `origin main` 触发 GitHub Actions；用 `gh run` 轮询直至 analyze/test/i18n/encoding/APK/IPA 全部成功；失败则定位修复重推
+  - 结果：UI 批次提交 `5e2ca10`/`4acb9d2`/`5fbdf9e`/`0046d97` 已推送；大文件播放修复 `21c6c07` 已推送；最终 run `50221923102` 双 job 全绿。
+- [x] T042 验证收尾：报告最终 commit、run id、APK/IPA artifact 状态；确认无新增 prefs 键、无 Release/tag；汇总未覆盖项（本机无移动设备，UI 走查以组件/布局测试代替）
+  - 结果：最终 commit `21c6c07`；run `50221923102` success；artifact `echoread-apk`（46,966,822 B）与 `echoread-ipa`（27,274,556 B）均上传；无 tag/Release；无新增/迁移 prefs 键；本机无移动设备，未做真机截图验证。
+  - 本地验证：analyze 65 条 info、0 error/0 warning；test 309/309 通过；i18n 361/361、编码 4684 文件通过。
 
 ---
 
