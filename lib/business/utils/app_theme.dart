@@ -11,12 +11,40 @@ class AppThemeOption {
   final Color color;
 }
 
+/// 主题与参考色板。深色基准取自参考项目截图：
+/// 近黑背景、分层表面、珊瑚主色、珊瑚容器、三级文字、深棕进度轨道。
+/// 浅色按同一层级关系推导，保证文字对比度与卡片层次。
 class AppTheme {
   AppTheme._();
 
-  static const Color defaultColor = Color(0xFFFFB747);
+  // ------------------------------------------------------------ 参考色板
+  static const Color darkBackground = Color(0xFF101115);
+  static const Color darkSurface = Color(0xFF17181C);
+  static const Color darkSurfaceAlt = Color(0xFF202127);
+  static const Color darkPrimary = Color(0xFFFF7A5B);
+  static const Color darkPrimaryContainer = Color(0xFF4B2824);
+  static const Color darkTextPrimary = Color(0xFFE8E9ED);
+  static const Color darkTextSecondary = Color(0xFF8F8F97);
+  static const Color darkTextTertiary = Color(0xFF5F6067);
+  static const Color darkDivider = Color(0xFF24252B);
+  static const Color darkTrack = Color(0xFF492A27);
+  static const Color darkNavUnselected = Color(0xFF9EA0AC);
+
+  static const Color lightBackground = Color(0xFFF5F6F8);
+  static const Color lightSurface = Color(0xFFFFFFFF);
+  static const Color lightTextPrimary = Color(0xFF17181E);
+  static const Color lightTextSecondary = Color(0xFF6B707A);
+  static const Color lightTextTertiary = Color(0xFF9AA0AC);
+  static const Color lightDivider = Color(0xFFECEEF3);
+  static const Color lightPrimaryContainer = Color(0xFFFCE2DB);
+
+  /// 深墨色：浅色主色（珊瑚）上做文字按钮时保证对比度。
+  static const Color onPrimaryInk = Color(0xFF1B1110);
+
+  static const Color defaultColor = Color(0xFFFF6B57);
 
   static const List<AppThemeOption> presets = [
+    AppThemeOption(key: 'settings.theme_coral', color: Color(0xFFFF6B57)),
     AppThemeOption(key: 'settings.theme_orange', color: Color(0xFFFFB747)),
     AppThemeOption(key: 'settings.theme_blue', color: Color(0xFF3B82F6)),
     AppThemeOption(key: 'settings.theme_green', color: Color(0xFF22C55E)),
@@ -53,37 +81,153 @@ class AppTheme {
     }
   }
 
+  /// 深色主色：默认珊瑚取参考实测值 `#FF7A5B`，其余预设不再额外提亮。
+  static Color resolveDarkPrimary(Color seedColor) =>
+      seedColor == defaultColor ? darkPrimary : seedColor;
+
+  static const String _fontFamily = 'AlibabaPuHuiTiSC';
+
+  /// 浅色主题：白色分层表面 + 珊瑚主色，文字用深墨保证对比度。
   static ThemeData buildTheme(Color seedColor) {
-    // 1. 生成基础配色方案
     final baseScheme = ColorScheme.fromSeed(seedColor: seedColor);
-    // 2. 🔥 强制覆盖 primary 为【你原来的色值】，永不改变
     final scheme = baseScheme.copyWith(
-      primary: seedColor, // 核心：锁定主色=你传入的原始颜色
-      onPrimary: Colors.white, // 主色上的文字/图标颜色（适配浅色主色）
+      primary: seedColor,
+      onPrimary: onPrimaryInk,
+      primaryContainer: lightPrimaryContainer,
+      onPrimaryContainer: const Color(0xFF5B1F14),
+      surface: lightSurface,
+      onSurface: lightTextPrimary,
+      onSurfaceVariant: lightTextSecondary,
+      outlineVariant: lightDivider,
     );
     return ThemeData(
       colorScheme: scheme,
       primaryColor: seedColor,
       useMaterial3: true,
       brightness: Brightness.light,
-      fontFamily: "AlibabaPuHuiTiSC",
+      fontFamily: _fontFamily,
+      scaffoldBackgroundColor: lightBackground,
+      canvasColor: lightSurface,
+      dividerColor: lightDivider,
+      appBarTheme: AppBarTheme(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        foregroundColor: lightTextPrimary,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        centerTitle: false,
+        titleTextStyle: const TextStyle(
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
+          color: lightTextPrimary,
+          fontFamily: _fontFamily,
+        ),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: lightSurface,
+        modalBackgroundColor: lightSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        modalElevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: lightSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected) ? Colors.white : Colors.white,
+        ),
+        trackColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected) ? scheme.primary : const Color(0xFFD7D9E0),
+        ),
+        trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
+      ),
+      dividerTheme: const DividerThemeData(color: lightDivider, thickness: 1, space: 1),
+      snackBarTheme: SnackBarThemeData(
+        backgroundColor: const Color(0xFF2A2D33),
+        contentTextStyle: const TextStyle(color: Colors.white, fontSize: 13.5, fontFamily: _fontFamily),
+        behavior: SnackBarBehavior.floating,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+      iconTheme: const IconThemeData(color: lightTextPrimary),
       pageTransitionsTheme: resolvePageTransitionsTheme(),
     );
   }
 
-  /// 深色主题。主色提亮一些以在深色背景上保持可读，按钮上的文字换成深色。
+  /// 深色主题：近黑背景 + 珊瑚主色；文字按钮用深墨，图标按钮由组件显式用白色。
   static ThemeData buildDarkTheme(Color seedColor) {
-    final scheme = ColorScheme.fromSeed(seedColor: seedColor, brightness: Brightness.dark).copyWith(
-      primary: tint(seedColor, 0.12),
-      onPrimary: const Color(0xFF15171D),
+    final primary = resolveDarkPrimary(seedColor);
+    final baseScheme = ColorScheme.fromSeed(seedColor: primary, brightness: Brightness.dark);
+    final scheme = baseScheme.copyWith(
+      primary: primary,
+      onPrimary: onPrimaryInk,
+      primaryContainer: darkPrimaryContainer,
+      onPrimaryContainer: const Color(0xFFFFD9CF),
+      surface: darkSurface,
+      onSurface: darkTextPrimary,
+      onSurfaceVariant: darkTextSecondary,
+      outlineVariant: darkDivider,
     );
     return ThemeData(
       colorScheme: scheme,
-      primaryColor: scheme.primary,
+      primaryColor: primary,
       useMaterial3: true,
       brightness: Brightness.dark,
-      fontFamily: "AlibabaPuHuiTiSC",
-      scaffoldBackgroundColor: const Color(0xFF0F1115),
+      fontFamily: _fontFamily,
+      scaffoldBackgroundColor: darkBackground,
+      canvasColor: darkSurface,
+      dividerColor: darkDivider,
+      appBarTheme: AppBarTheme(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        foregroundColor: darkTextPrimary,
+        elevation: 0,
+        scrolledUnderElevation: 0,
+        centerTitle: false,
+        titleTextStyle: const TextStyle(
+          fontSize: 20,
+          fontWeight: FontWeight.w700,
+          color: darkTextPrimary,
+          fontFamily: _fontFamily,
+        ),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: darkSurface,
+        modalBackgroundColor: darkSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        modalElevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: darkSurface,
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected) ? Colors.white : const Color(0xFFB9BAC3),
+        ),
+        trackColor: WidgetStateProperty.resolveWith(
+          (states) => states.contains(WidgetState.selected) ? primary : const Color(0xFF33343B),
+        ),
+        trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
+      ),
+      dividerTheme: const DividerThemeData(color: darkDivider, thickness: 1, space: 1),
+      snackBarTheme: SnackBarThemeData(
+        backgroundColor: const Color(0xFF26272E),
+        contentTextStyle: const TextStyle(color: darkTextPrimary, fontSize: 13.5, fontFamily: _fontFamily),
+        behavior: SnackBarBehavior.floating,
+        elevation: 0,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+      iconTheme: const IconThemeData(color: darkTextPrimary),
       pageTransitionsTheme: resolvePageTransitionsTheme(),
     );
   }

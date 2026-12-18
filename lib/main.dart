@@ -280,9 +280,30 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
               return ValueListenableBuilder<bool>(
                 valueListenable: AppTheme.isDarkMode,
                 builder: (context, dark, _) {
-                  return Theme(
-                    data: dark ? AppTheme.buildDarkTheme(seedColor) : AppTheme.buildTheme(seedColor),
-                    child: child ?? const SizedBox.shrink(),
+                  // 状态栏/系统导航栏图标明暗随主题切换：深色浅图标、浅色深图标。
+                  final overlay = dark
+                      ? const SystemUiOverlayStyle(
+                          statusBarColor: Colors.transparent,
+                          statusBarIconBrightness: Brightness.light,
+                          statusBarBrightness: Brightness.dark,
+                          systemNavigationBarColor: AppTheme.darkBackground,
+                          systemNavigationBarIconBrightness: Brightness.light,
+                          systemNavigationBarDividerColor: Colors.transparent,
+                        )
+                      : const SystemUiOverlayStyle(
+                          statusBarColor: Colors.transparent,
+                          statusBarIconBrightness: Brightness.dark,
+                          statusBarBrightness: Brightness.light,
+                          systemNavigationBarColor: AppTheme.lightBackground,
+                          systemNavigationBarIconBrightness: Brightness.dark,
+                          systemNavigationBarDividerColor: Colors.transparent,
+                        );
+                  return AnnotatedRegion<SystemUiOverlayStyle>(
+                    value: overlay,
+                    child: Theme(
+                      data: dark ? AppTheme.buildDarkTheme(seedColor) : AppTheme.buildTheme(seedColor),
+                      child: child ?? const SizedBox.shrink(),
+                    ),
                   );
                 },
               );

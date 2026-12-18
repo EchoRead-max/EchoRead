@@ -47,6 +47,6 @@ class SPUtils {
   }
 
   static bool getDarkMode() {
-    return prefs?.getBool(_keyAppDarkMode) ?? false;
+    return prefs?.getBool(_keyAppDarkMode) ?? true;
   }
 }

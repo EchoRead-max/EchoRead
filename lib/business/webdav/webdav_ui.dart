@@ -21,37 +21,105 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart' hide Trans;
 import 'package:just_audio/just_audio.dart';
 
-/// 界面用的颜色、圆角、文案格式。浅色/深色两套，页面只从这里取色，不自己写死。
+/// 界面用的颜色、字号、圆角、文案格式。浅色/深色两套，页面只从这里取色，不自己写死。
+///
+/// 深色基准来自参考项目截图：近黑背景 `#101115`、表面 `#17181C`、
+/// 珊瑚主色 `#FF7A5B`、主色容器 `#4B2824`、深棕轨道 `#492A27`。
 class AppUi {
   AppUi._();
 
-  static const double radius = 18;
+  // 形状令牌
+  static const double radius = 18; // 卡片
   static const double radiusSmall = 12;
+  static const double rowCoverRadius = 10; // 书行 3:4 封面
+  static const double sheetRadius = 24; // 底部面板
+  static const double buttonRadius = 14;
+  static const double navPillRadius = 14; // 底栏选中胶囊
   static const double gutter = 16;
+
+  // 字号令牌
+  static const double pageTitleSize = 28;
+  static const double playerTitleSize = 24;
+  static const double sectionTitleSize = 13.5;
+  static const double rowTitleSize = 16;
+  static const double rowSubtitleSize = 13;
+  static const double statusSize = 13;
 
   static bool isDark(BuildContext context) => Theme.of(context).brightness == Brightness.dark;
 
+  static Color primary(BuildContext context) => Theme.of(context).colorScheme.primary;
+
   static Color pageBackground(BuildContext context) =>
-      isDark(context) ? const Color(0xFF0E1014) : const Color(0xFFF4F5F9);
+      isDark(context) ? AppTheme.darkBackground : AppTheme.lightBackground;
 
   static Color cardColor(BuildContext context) =>
-      isDark(context) ? const Color(0xFF171A20) : Colors.white;
+      isDark(context) ? AppTheme.darkSurface : AppTheme.lightSurface;
 
-  /// 比卡片再深/浅一层：输入框、进度条轨道。
+  /// 比卡片再深/浅一层：输入框、进度条轨道、底栏未选中胶囊。
   static Color fillColor(BuildContext context) =>
-      isDark(context) ? const Color(0xFF22262E) : const Color(0xFFF0F1F5);
+      isDark(context) ? AppTheme.darkSurfaceAlt : const Color(0xFFF0F1F5);
+
+  /// 主色容器：设置/入口行的珊瑚圆角图标块底色。
+  static Color primaryContainer(BuildContext context) =>
+      Theme.of(context).colorScheme.primaryContainer;
 
   static Color textPrimary(BuildContext context) =>
-      isDark(context) ? const Color(0xFFF4F5F8) : const Color(0xFF191B20);
+      isDark(context) ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary;
 
   static Color textSecondary(BuildContext context) =>
-      isDark(context) ? const Color(0xFFA9AEB9) : const Color(0xFF666C78);
+      isDark(context) ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary;
 
   static Color textTertiary(BuildContext context) =>
-      isDark(context) ? const Color(0xFF767C89) : const Color(0xFF9AA0AC);
+      isDark(context) ? AppTheme.darkTextTertiary : AppTheme.lightTextTertiary;
 
   static Color divider(BuildContext context) =>
-      isDark(context) ? const Color(0xFF262A33) : const Color(0xFFECEEF3);
+      isDark(context) ? AppTheme.darkDivider : AppTheme.lightDivider;
+
+  /// 播放进度轨道底色。
+  static Color seekTrack(BuildContext context) =>
+      isDark(context) ? AppTheme.darkTrack : Theme.of(context).colorScheme.primary.withValues(alpha: 0.18);
+
+  /// 底栏未选中图标/文字。
+  static Color navUnselected(BuildContext context) =>
+      isDark(context) ? AppTheme.darkNavUnselected : AppTheme.lightTextSecondary;
+
+  /// 文件夹/目录图标的暖黄色（浅色下加深保证对比度）。
+  static Color folderAccent(BuildContext context) =>
+      isDark(context) ? const Color(0xFFE0A030) : const Color(0xFFB8791A);
+
+  /// 置顶星标的金色。
+  static Color star(BuildContext context) =>
+      isDark(context) ? const Color(0xFFFFC53D) : const Color(0xFFE8A33D);
+
+  // 文字样式令牌
+  static TextStyle pageTitleStyle(BuildContext context, {double size = pageTitleSize}) => TextStyle(
+    fontSize: size,
+    fontWeight: FontWeight.w800,
+    color: textPrimary(context),
+    height: 1.15,
+    letterSpacing: -0.2,
+  );
+
+  static TextStyle sectionTitleStyle(BuildContext context) => TextStyle(
+    fontSize: sectionTitleSize,
+    fontWeight: FontWeight.w700,
+    color: primary(context),
+  );
+
+  static TextStyle rowTitleStyle(BuildContext context) => TextStyle(
+    fontSize: rowTitleSize,
+    fontWeight: FontWeight.w600,
+    color: textPrimary(context),
+  );
+
+  static TextStyle rowSubtitleStyle(BuildContext context) =>
+      TextStyle(fontSize: rowSubtitleSize, color: textSecondary(context));
+
+  static TextStyle statusStyle(BuildContext context) => TextStyle(
+    fontSize: statusSize,
+    fontWeight: FontWeight.w500,
+    color: primary(context),
+  );
 
   static Color success(BuildContext context) =>
       isDark(context) ? const Color(0xFF5EE39A) : const Color(0xFF18A957);
@@ -84,7 +152,7 @@ class AppUi {
     return LinearGradient(
       begin: Alignment.topLeft,
       end: Alignment.bottomRight,
-      colors: [AppTheme.tint(primary, 0.06), AppTheme.tint(primary, -0.1)],
+      colors: [primary, AppTheme.tint(primary, -0.05)],
     );
   }
 
@@ -155,6 +223,68 @@ class AppUi {
   }
 }
 
+/// 超大页面标题：28pt/w800，左对齐；右侧可放操作图标。
+///
+/// [secondaryLabel] + [onSecondaryTap] 用于书架「书架 / 文件夹」这类文字切换，
+/// 选中态用珊瑚色，替代旧的大 segmented 卡片。
+class AppPageHeader extends StatelessWidget {
+  const AppPageHeader({
+    super.key,
+    required this.title,
+    this.actions,
+    this.secondaryLabel,
+    this.onSecondaryTap,
+    this.padding,
+  });
+
+  final String title;
+  final List<Widget>? actions;
+  final String? secondaryLabel;
+  final VoidCallback? onSecondaryTap;
+  final EdgeInsetsGeometry? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final secondary = secondaryLabel;
+    return Padding(
+      padding: padding ?? const EdgeInsets.fromLTRB(20, 12, 8, 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Flexible(
+            child: Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppUi.pageTitleStyle(context),
+            ),
+          ),
+          if (secondary != null)
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onSecondaryTap,
+              child: Container(
+                constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                alignment: Alignment.center,
+                child: Text(
+                  secondary,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w500,
+                    color: AppUi.textSecondary(context),
+                  ),
+                ),
+              ),
+            ),
+          const Spacer(),
+          ...?actions,
+        ],
+      ),
+    );
+  }
+}
+
 /// 卡片容器。[onTap] 不为空时带水波纹。
 class AppCard extends StatelessWidget {
   const AppCard({
@@ -201,7 +331,7 @@ class AppCard extends StatelessWidget {
   }
 }
 
-/// 分组标题：粗体小标题 + 右侧灰色数量。
+/// 分组标题：珊瑚色小标题 + 右侧灰色数量。
 class AppSectionTitle extends StatelessWidget {
   const AppSectionTitle(this.title, {super.key, this.trailing, this.action});
 
@@ -220,7 +350,7 @@ class AppSectionTitle extends StatelessWidget {
               title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context)),
+              style: AppUi.sectionTitleStyle(context),
             ),
           ),
           if (trailing != null)
@@ -265,9 +395,9 @@ class AppChip extends StatelessWidget {
   }
 }
 
-/// 行首的圆角方块图标。
+/// 行首的圆角方块图标：参考设置/插件页的珊瑚容器图标块（44pt / 圆角 14）。
 class AppIconBox extends StatelessWidget {
-  const AppIconBox({super.key, required this.icon, required this.color, this.size = 40});
+  const AppIconBox({super.key, required this.icon, required this.color, this.size = 44});
 
   final IconData icon;
   final Color color;
@@ -275,11 +405,16 @@ class AppIconBox extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final primary = AppUi.primary(context);
+    final isPrimary = color == primary;
     return Container(
       width: size,
       height: size,
-      decoration: BoxDecoration(color: AppUi.tint(context, color), borderRadius: BorderRadius.circular(size * 0.3)),
-      child: Icon(icon, size: size * 0.55, color: color),
+      decoration: BoxDecoration(
+        color: isPrimary ? AppUi.primaryContainer(context) : AppUi.tint(context, color, 0.18),
+        borderRadius: BorderRadius.circular(size * 0.32),
+      ),
+      child: Icon(icon, size: size * 0.48, color: isPrimary ? primary : color),
     );
   }
 }
@@ -310,17 +445,13 @@ class AppStateView extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 84,
-              height: 84,
+              width: 76,
+              height: 76,
               decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [AppUi.tint(context, primary, 0.3), AppUi.tint(context, primary, 0.08)],
-                ),
+                color: AppUi.primaryContainer(context),
+                borderRadius: BorderRadius.circular(24),
               ),
-              child: Icon(icon, size: 38, color: primary),
+              child: Icon(icon, size: 34, color: primary),
             ),
             const SizedBox(height: 18),
             Text(
@@ -633,6 +764,7 @@ class AppSeekBar extends StatefulWidget {
     this.activeColor,
     this.trackColor,
     this.height = 34,
+    this.trackHeight = 9,
   });
 
   final Duration duration;
@@ -644,6 +776,9 @@ class AppSeekBar extends StatefulWidget {
   final Color? activeColor;
   final Color? trackColor;
   final double height;
+
+  /// 轨道粗细。播放页用 8-10 的粗圆角轨道。
+  final double trackHeight;
 
   @override
   State<AppSeekBar> createState() => _AppSeekBarState();
@@ -660,11 +795,12 @@ class _AppSeekBarState extends State<AppSeekBar> {
   @override
   Widget build(BuildContext context) {
     final active = widget.activeColor ?? Theme.of(context).colorScheme.primary;
-    final track = widget.trackColor ?? active.withValues(alpha: 0.18);
+    final track = widget.trackColor ?? AppUi.seekTrack(context);
     final shownMs = math.min(_dragMs ?? widget.position.inMilliseconds.toDouble(), _maxMs);
     final shownFactor = (shownMs / _maxMs).clamp(0.0, 1.0);
     final bufferedFactor = (widget.buffered.inMilliseconds / _maxMs).clamp(0.0, 1.0);
     final dragging = _dragMs != null;
+    final trackRadius = BorderRadius.circular(widget.trackHeight / 2);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -682,29 +818,26 @@ class _AppSeekBarState extends State<AppSeekBar> {
             height: widget.height,
             child: Center(
               child: SizedBox(
-                height: 5,
+                height: widget.trackHeight,
                 child: Stack(
                   clipBehavior: Clip.none,
                   children: [
                     Container(
-                      decoration: BoxDecoration(color: track, borderRadius: BorderRadius.circular(3)),
+                      decoration: BoxDecoration(color: track, borderRadius: trackRadius),
                     ),
                     FractionallySizedBox(
                       widthFactor: bufferedFactor,
                       child: Container(
                         decoration: BoxDecoration(
-                          color: active.withValues(alpha: 0.3),
-                          borderRadius: BorderRadius.circular(3),
+                          color: active.withValues(alpha: 0.35),
+                          borderRadius: trackRadius,
                         ),
                       ),
                     ),
                     FractionallySizedBox(
                       widthFactor: shownFactor,
                       child: Container(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(colors: [active.withValues(alpha: 0.7), active]),
-                          borderRadius: BorderRadius.circular(3),
-                        ),
+                        decoration: BoxDecoration(color: active, borderRadius: trackRadius),
                       ),
                     ),
                     // 圆钮跟着进度走；拖动时放大。
@@ -810,7 +943,10 @@ class _PlayingIndicatorState extends State<PlayingIndicator> with SingleTickerPr
 
 /// 底部迷你播放条：有内容载入播放器时显示，点一下回到播放页。
 class WebDavMiniPlayer extends StatefulWidget {
-  const WebDavMiniPlayer({super.key});
+  const WebDavMiniPlayer({super.key, this.attachedToNav = false});
+
+  /// 贴在五 Tab 底栏上方：去掉外边距/圆角，改为整条扁平样式。
+  final bool attachedToNav;
 
   @override
   State<WebDavMiniPlayer> createState() => _WebDavMiniPlayerState();
@@ -821,24 +957,44 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
   StreamSubscription<PlayPositionEvent>? _positionSub;
   MediaItem? _item;
   String _positionText = '';
+  double _fraction = 0;
 
   @override
   void initState() {
     super.initState();
     _item = PlayerUtils.getCurrentMediaItem();
     _positionText = AppUi.formatDuration(player.position);
+    _updateFraction(player.position, player.duration);
     _statusSub = eventBus.on<PlayStatusEvent>().listen((_) => _refreshItem());
     _positionSub = eventBus.on<PlayPositionEvent>().listen((event) {
       // 播放进度一秒变一次就够了，别跟着进度流每帧重建。
       final text = AppUi.formatSeconds(event.currentSyncDuration ?? 0);
-      if (text == _positionText || !mounted) return;
-      setState(() => _positionText = text);
+      final nextFraction = _fractionOf(player.position, player.duration);
+      if ((text == _positionText && nextFraction == _fraction) || !mounted) return;
+      setState(() {
+        _positionText = text;
+        _fraction = nextFraction;
+      });
     });
+  }
+
+  static double _fractionOf(Duration position, Duration? duration) {
+    final total = duration?.inMilliseconds ?? 0;
+    if (total <= 0) return 0;
+    return (position.inMilliseconds / total).clamp(0.0, 1.0);
+  }
+
+  void _updateFraction(Duration position, Duration? duration) {
+    _fraction = _fractionOf(position, duration);
   }
 
   void _refreshItem() {
     if (!mounted) return;
-    setState(() => _item = PlayerUtils.getCurrentMediaItem());
+    setState(() {
+      _item = PlayerUtils.getCurrentMediaItem();
+      _positionText = AppUi.formatDuration(player.position);
+      _fraction = _fractionOf(player.position, player.duration);
+    });
   }
 
   void _togglePlay() {
@@ -874,102 +1030,135 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
     final playing = player.playing && player.processingState != ProcessingState.completed;
     final radius = BorderRadius.circular(20);
 
-    return SafeArea(
-      top: false,
-      minimum: const EdgeInsets.fromLTRB(10, 6, 10, 8),
-      child: GestureDetector(
-        onTap: () => Get.to<void>(() => const Player()),
-        child: Container(
-          // 只给下限：系统字号调大时两行字会变高，写死高度会被裁掉。
-          constraints: const BoxConstraints(minHeight: 62),
-          padding: const EdgeInsets.fromLTRB(10, 8, 6, 8),
-          decoration: BoxDecoration(
-            color: AppUi.cardColor(context),
-            borderRadius: radius,
-            border: Border.all(color: AppUi.divider(context)),
-            boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
-          ),
-          child: Row(
-            children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: coverUrl.isEmpty
-                      ? const CoverPlaceholder(iconSize: 20)
-                      : Image.network(
-                          coverUrl,
-                          headers: item.artHeaders,
-                          cacheWidth: 176,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
-                        ),
+    final attached = widget.attachedToNav;
+    final content = GestureDetector(
+      onTap: () => Get.to<void>(() => const Player()),
+      child: Container(
+        // 只给下限：系统字号调大时两行字会变高，写死高度会被裁掉。
+        constraints: BoxConstraints(minHeight: attached ? 58 : 62),
+        padding: EdgeInsets.fromLTRB(12, attached ? 6 : 8, 6, attached ? 6 : 8),
+        decoration: BoxDecoration(
+          // 贴底栏时与页面同为近黑；独立页面保留圆角卡片形态。
+          color: attached && AppUi.isDark(context) ? AppUi.pageBackground(context) : AppUi.cardColor(context),
+          borderRadius: attached ? BorderRadius.zero : radius,
+          border: attached
+              ? Border(top: BorderSide(color: AppUi.divider(context)))
+              : Border.all(color: AppUi.divider(context)),
+          boxShadow: attached || AppUi.isDark(context) ? null : [AppUi.softShadow()],
+        ),
+        child: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(attached ? 10 : 12),
+              child: SizedBox(
+                width: 44,
+                height: 44,
+                child: coverUrl.isEmpty
+                    ? const CoverPlaceholder(iconSize: 20)
+                    : Image.network(
+                        coverUrl,
+                        headers: item.artHeaders,
+                        cacheWidth: 176,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
+                      ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              // 必须 min：bottomNavigationBar 槽位给的高度上限是整屏那么高，
+              // 默认 max 会有多少占多少，播放条就被撑成整屏幕布、盖住整个书架
+              // （真机表现：回首页看到「白页 + 悬在屏幕正中的播放条」）。
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    album.isNotEmpty ? album : item.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    '${item.title} · $_positionText',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'player.next'.tr(),
+              onPressed: player.hasNext ? () => unawaited(PlayerUtils.next()) : null,
+              icon: Icon(Icons.skip_next_rounded, color: AppUi.textPrimary(context)),
+            ),
+            const SizedBox(width: 2),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _togglePlay,
+              child: SizedBox(
+                width: 44,
+                height: 44,
+                child: Center(
+                  child: Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
+                    child: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: Colors.white, size: 24),
+                  ),
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                // 必须 min：bottomNavigationBar 槽位给的高度上限是整屏那么高，
-                // 默认 max 会有多少占多少，播放条就被撑成整屏幕布、盖住整个书架
-                // （真机表现：回首页看到「白页 + 悬在屏幕正中的播放条」）。
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      album.isNotEmpty ? album : item.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${item.title} · $_positionText',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: 'player.next'.tr(),
-                onPressed: player.hasNext ? player.seekToNext : null,
-                icon: Icon(Icons.skip_next_rounded, color: AppUi.textPrimary(context)),
-              ),
-              const SizedBox(width: 4),
-              GestureDetector(
-                onTap: _togglePlay,
-                child: Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(gradient: AppUi.primaryGradient(context), shape: BoxShape.circle),
-                  child: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: scheme.onPrimary, size: 26),
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
+    );
+
+    if (!attached) {
+      return SafeArea(
+        top: false,
+        minimum: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+        child: content,
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 顶部 2px 细进度线：与播放进度同步（参考的贴底迷你条结构）。
+        ClipRect(
+          child: LinearProgressIndicator(
+            value: _fraction,
+            minHeight: 2,
+            color: scheme.primary,
+            backgroundColor: AppUi.seekTrack(context),
+          ),
+        ),
+        content,
+      ],
     );
   }
 }
 
 // ------------------------------------------------------------------ 弹层
 
-/// 统一风格的底部弹层。
+/// 统一风格的底部弹层：表面色 + 顶部 24 圆角，浅/深色共用 theme 表面。
 Future<T?> showAppSheet<T>(
   BuildContext context, {
   required WidgetBuilder builder,
   bool isScrollControlled = false,
 }) {
+  final surface = Theme.of(context).bottomSheetTheme.backgroundColor ?? AppUi.cardColor(context);
   return showModalBottomSheet<T>(
     context: context,
     isScrollControlled: isScrollControlled,
     useSafeArea: true,
-    backgroundColor: AppUi.cardColor(context),
-    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+    backgroundColor: surface,
+    elevation: 0,
+    barrierColor: Colors.black.withValues(alpha: 0.55),
+    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
     clipBehavior: Clip.antiAlias,
     builder: builder,
   );
@@ -1020,7 +1209,7 @@ class AppSheetHeader extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(title, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context))),
+          Text(title, style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: AppUi.textPrimary(context))),
           if (subtitle != null) ...[
             const SizedBox(height: 4),
             Text(subtitle, style: TextStyle(fontSize: 12.5, height: 1.5, color: AppUi.textSecondary(context))),
@@ -1048,24 +1237,26 @@ Future<void> showAppActionSheet(BuildContext context, {String? title, required L
     context,
     builder: (sheetContext) => SafeArea(
       top: false,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (title != null) AppSheetHeader(title),
-          for (final action in actions)
-            ListTile(
-              leading: Icon(action.icon, color: action.color),
-              title: Text(
-                action.label,
-                style: TextStyle(fontSize: 15, color: action.color ?? AppUi.textPrimary(context)),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (title != null) AppSheetHeader(title),
+            for (final action in actions)
+              ListTile(
+                leading: Icon(action.icon, color: action.color),
+                title: Text(
+                  action.label,
+                  style: TextStyle(fontSize: 15, color: action.color ?? AppUi.textPrimary(sheetContext)),
+                ),
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  action.onTap();
+                },
               ),
-              onTap: () {
-                Navigator.of(sheetContext).pop();
-                action.onTap();
-              },
-            ),
-          const SizedBox(height: 8),
-        ],
+            const SizedBox(height: 8),
+          ],
+        ),
       ),
     ),
   );
@@ -1084,21 +1275,19 @@ class AppGradientButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final onPrimary = Theme.of(context).colorScheme.onPrimary;
-    const radius = 14.0;
+    final scheme = Theme.of(context).colorScheme;
+    final onPrimary = scheme.onPrimary;
+    const radius = AppUi.buttonRadius;
     final button = Material(
-      color: Colors.transparent,
-      child: Ink(
-        decoration: BoxDecoration(
-          gradient: AppUi.primaryGradient(context),
-          borderRadius: BorderRadius.circular(radius),
-          boxShadow: AppUi.isDark(context) ? null : [AppUi.softShadow()],
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(radius),
-          onTap: onTap,
+      color: scheme.primary,
+      borderRadius: BorderRadius.circular(radius),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(radius),
+        onTap: onTap,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 50),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
             child: Row(
               mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
@@ -1143,15 +1332,18 @@ class AppSwitchRow extends StatelessWidget {
   Widget build(BuildContext context) {
     return InkWell(
       onTap: () => onChanged(!value),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-        child: Row(
-          children: [
-            _leading(context, icon, iconColor ?? Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 12),
-            Expanded(child: _titleBlock(context, title, subtitle)),
-            Switch(value: value, onChanged: onChanged),
-          ],
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+          child: Row(
+            children: [
+              _leading(context, icon, iconColor ?? Theme.of(context).colorScheme.primary),
+              const SizedBox(width: 12),
+              Expanded(child: _titleBlock(context, title, subtitle)),
+              Switch(value: value, onChanged: onChanged),
+            ],
+          ),
         ),
       ),
     );
@@ -1182,18 +1374,21 @@ class AppNavRow extends StatelessWidget {
     final text = trailingText;
     return InkWell(
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
-        child: Row(
-          children: [
-            _leading(context, icon, iconColor ?? Theme.of(context).colorScheme.primary),
-            const SizedBox(width: 12),
-            Expanded(child: _titleBlock(context, title, subtitle)),
-            const SizedBox(width: 8),
-            if (text != null)
-              Text(text, style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
-            Icon(Icons.chevron_right_rounded, color: AppUi.textTertiary(context)),
-          ],
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
+          child: Row(
+            children: [
+              _leading(context, icon, iconColor ?? Theme.of(context).colorScheme.primary),
+              const SizedBox(width: 12),
+              Expanded(child: _titleBlock(context, title, subtitle)),
+              const SizedBox(width: 8),
+              if (text != null)
+                Text(text, style: TextStyle(fontSize: 14, color: AppUi.textSecondary(context))),
+              Icon(Icons.chevron_right_rounded, color: AppUi.textTertiary(context)),
+            ],
+          ),
         ),
       ),
     );
@@ -1203,15 +1398,26 @@ class AppNavRow extends StatelessWidget {
 Widget _titleBlock(BuildContext context, String title, String? subtitle) {
   return Column(
     crossAxisAlignment: CrossAxisAlignment.start,
+    mainAxisSize: MainAxisSize.min,
     children: [
-      Text(title, style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w500, color: AppUi.textPrimary(context))),
+      Text(
+        title,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+      ),
       if (subtitle != null) ...[
         const SizedBox(height: 2),
-        Text(subtitle, style: TextStyle(fontSize: 12, height: 1.4, color: AppUi.textSecondary(context))),
+        Text(
+          subtitle,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 13, height: 1.35, color: AppUi.textSecondary(context)),
+        ),
       ],
     ],
   );
 }
 
 Widget _leading(BuildContext context, IconData icon, Color color) =>
-    AppIconBox(icon: icon, color: color, size: 36);
+    AppIconBox(icon: icon, color: color, size: 44);

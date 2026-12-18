@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart';
 
-import 'app_theme.dart';
-
 class DialogUtils {
   const DialogUtils._();
 
@@ -22,22 +20,20 @@ class DialogUtils {
     return showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: BorderSide(color: AppTheme.tint(primary, 0.35)),
-        ),
+        // 参考风格：表面色 + 16 圆角 + 珊瑚主操作，去掉描边与色调叠加。
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         backgroundColor: theme.colorScheme.surface,
-        surfaceTintColor: AppTheme.tint(primary, 0.26),
-        titlePadding: title == null ? null : const EdgeInsets.fromLTRB(18, 16, 18, 8),
-        contentPadding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
-        actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+        surfaceTintColor: Colors.transparent,
+        titlePadding: title == null ? null : const EdgeInsets.fromLTRB(20, 18, 20, 8),
+        contentPadding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+        actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
         title: title,
         content: content,
         actions: [
           TextButton(
             onPressed: () => Navigator.of(dialogContext).pop(false),
             style: TextButton.styleFrom(
-              foregroundColor: theme.textTheme.bodyMedium?.color?.withValues(alpha: 0.76),
+              foregroundColor: theme.textTheme.bodyMedium?.color?.withValues(alpha: 0.7),
             ),
             child: Text(cancelText),
           ),
@@ -46,8 +42,8 @@ class DialogUtils {
             style: FilledButton.styleFrom(
               backgroundColor: actionColor,
               foregroundColor: onAction,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
             ),
             child: Text(confirmText),
           ),

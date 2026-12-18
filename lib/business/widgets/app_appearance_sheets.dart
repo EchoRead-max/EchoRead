@@ -107,6 +107,9 @@ class _ThemeSwatch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final checkColor = ThemeData.estimateBrightnessForColor(option.color) == Brightness.dark
+        ? Colors.white
+        : AppTheme.onPrimaryInk;
     return GestureDetector(
       onTap: onTap,
       child: Container(
@@ -127,7 +130,7 @@ class _ThemeSwatch extends StatelessWidget {
                 shape: BoxShape.circle,
                 boxShadow: AppUi.isDark(context) ? null : [BoxShadow(color: option.color.withValues(alpha: 0.35), blurRadius: 10)],
               ),
-              child: selected ? const Icon(Icons.check, size: 18, color: Colors.white) : null,
+              child: selected ? Icon(Icons.check, size: 18, color: checkColor) : null,
             ),
             const SizedBox(height: 8),
             Text(
