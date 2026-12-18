@@ -79,6 +79,18 @@ void main() {
 
   Future<void> settle([int milliseconds = 250]) => Future<void>.delayed(Duration(milliseconds: milliseconds));
 
+  /// 等某个条件成立（轮询 10ms）。CI 的 macOS runner 启动较慢，固定 sleep
+  /// 可能在首个请求发出前就返回，导致「前置: 第一轮已经请求过一次」偶发失败。
+  Future<void> waitUntil(bool Function() condition, {Duration timeout = const Duration(seconds: 5)}) async {
+    final deadline = DateTime.now().add(timeout);
+    while (!condition()) {
+      if (DateTime.now().isAfter(deadline)) {
+        fail('waitUntil timed out after ${timeout.inMilliseconds}ms');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  }
+
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     SPUtils.prefs = await SharedPreferences.getInstance();
@@ -958,7 +970,7 @@ void main() {
       files: [WebDavEntry.under(book, 'CD2/02.mp3', size: data.length)],
       manual: true,
     );
-    await settle(120);
+    await waitUntil(() => dav.requests.isNotEmpty);
     expect(dav.requests, hasLength(1), reason: '前置: 第一轮已经请求过一次');
 
     // 第二轮马上要开跑：让它的请求压住响应头，卡在「收到请求还没开始收数据」。
