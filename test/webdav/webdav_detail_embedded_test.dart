@@ -132,6 +132,8 @@ void main() {
     serve('chpl.m4b');
     singleFileBook('/dav/整本', '雪中.m4b');
     await openDetail(tester, '/dav/整本');
+    // macOS CI 比本机慢：章节解析完到列表建出来还有一拍，等标题出现再断言。
+    await settleIo(tester, until: find.text('第一章 雪中悍刀行'));
 
     expect(reads, 1, reason: '只有一个文件的书一定去读它的章节');
     for (final title in ['第一章 雪中悍刀行', 'Chapter Two', '第三节 Chapter & <Special> "Chars"']) {
