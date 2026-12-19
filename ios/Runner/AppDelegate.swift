@@ -57,14 +57,14 @@ import UIKit
           result(FlutterMethodNotImplemented)
           return
         }
-        result(NSProcessInfo.processInfo.isLowPowerModeEnabled)
+        result(ProcessInfo.processInfo.isLowPowerModeEnabled)
       }
       powerStateObserver = NotificationCenter.default.addObserver(
         forName: .NSProcessInfoPowerStateDidChange,
         object: nil,
         queue: .main
       ) { [weak channel] _ in
-        channel?.invokeMethod("onLowPowerModeChanged", arguments: NSProcessInfo.processInfo.isLowPowerModeEnabled)
+        channel?.invokeMethod("onLowPowerModeChanged", arguments: ProcessInfo.processInfo.isLowPowerModeEnabled)
       }
       energyChannel = channel
     }
