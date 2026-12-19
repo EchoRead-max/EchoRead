@@ -176,4 +176,5 @@ Zcoder 在 20 轮期间又完成了「音频体检 / 去秒级轮询（睡眠定
   - 删除 `test/webdav/webdav_detail_episode_test.dart` 未使用的 import。
   - Android 省电模式广播接收器在 Activity 销毁时注销，避免 LeakedReceiver。
 - 复跑：`flutter test` **563/563 通过**；`flutter analyze --no-fatal-infos` 0 error / 0 warning / 79 info；i18n **439/439**（代码引用 369）；encoding **4755 文件 OK**。
-- 结论：可以推送；本机 Windows 无法编译 iOS 原生通道，交由 GitHub Actions iOS job 首次编译验证。
+- CI：GitHub Actions run `50470711090` **Android + iOS 全绿**（修复首轮 `NSProcessInfo` Swift 编译错误、macOS 章节目录测试慢一拍后）。产物：`echoread-apk/app-release.apk` 81,555,088 B（SHA-256 `D1F1BB42…A140`），`echoread-ipa/echoread-unsigned.ipa` 27,701,276 B（SHA-256 `76830E10…BA93`），已下载到 `webdav_work/ci_50470711090/`。
+- 结论：推送与出包完成；本机 Windows 无法编译 iOS 原生通道，已由 CI iOS job 编译验证。
