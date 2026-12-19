@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -92,6 +95,64 @@ void main() {
     test('数据坏了不炸：当没有', () async {
       await SPUtils.prefs?.setString('webdav_book_tag_map', '{');
       expect(WebDavStore.tagsOf('/a'), isEmpty);
+    });
+  });
+
+  group('旧版无书库前缀的分类/标签', () {
+    const path = '/dav/书';
+
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({
+        'webdav_config': jsonEncode({
+          'scheme': 'https',
+          'host': 'a.example.com',
+          'port': 443,
+          'rootPath': '/dav',
+          'username': 'u',
+          'password': '',
+          'rememberPassword': false,
+        }),
+      });
+      SPUtils.prefs = await SharedPreferences.getInstance();
+    });
+
+    String legacyKey() => WebDavApi.djb2Hex(path);
+    String scopedKey() => '${WebDavStore.currentScopeKey}_${legacyKey()}';
+
+    test('旧版分类首次读到时归当前书库，旧键被搬走', () async {
+      final legacy = legacyKey();
+      await SPUtils.prefs?.setString('webdav_book_category_map', jsonEncode({legacy: 'wuxia_xianxia'}));
+
+      expect(WebDavStore.categoryOf(path), 'wuxia_xianxia');
+      final map = jsonDecode(SPUtils.prefs!.getString('webdav_book_category_map')!) as Map;
+      expect(map[scopedKey()], 'wuxia_xianxia');
+      expect(map.containsKey(legacy), isFalse, reason: '旧键已迁到当前书库，避免被其它服务器共用');
+    });
+
+    test('旧版分类的清除非得把旧键一起删，不能读时又回退出来', () async {
+      final legacy = legacyKey();
+      await SPUtils.prefs?.setString('webdav_book_category_map', jsonEncode({legacy: 'wuxia_xianxia'}));
+
+      WebDavStore.setBookCategory(path, null);
+      expect(WebDavStore.categoryOf(path), isNull);
+      final map = jsonDecode(SPUtils.prefs!.getString('webdav_book_category_map')!) as Map;
+      expect(map.containsKey(legacy), isFalse, reason: '清除必须连旧键一起删除');
+    });
+
+    test('旧版标签首次读到时归当前书库，清空后不再回退', () async {
+      final legacy = legacyKey();
+      await SPUtils.prefs?.setString('webdav_book_tag_map', jsonEncode({legacy: ['仙侠']}));
+
+      expect(WebDavStore.tagsOf(path), ['仙侠']);
+      final migrated = jsonDecode(SPUtils.prefs!.getString('webdav_book_tag_map')!) as Map;
+      expect(migrated[scopedKey()], ['仙侠']);
+      expect(migrated.containsKey(legacy), isFalse);
+
+      await SPUtils.prefs?.setString('webdav_book_tag_map', jsonEncode({legacy: ['仙侠']}));
+      WebDavStore.setBookTags(path, const []);
+      expect(WebDavStore.tagsOf(path), isEmpty);
+      final cleared = jsonDecode(SPUtils.prefs!.getString('webdav_book_tag_map')!) as Map;
+      expect(cleared.containsKey(legacy), isFalse, reason: '清空必须连旧键一起删除');
     });
   });
 }

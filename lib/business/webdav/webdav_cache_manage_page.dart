@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:echoread/business/utils/dialog_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_chapters.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
 import 'package:echoread/business/webdav/webdav_prefs.dart';
@@ -35,6 +36,9 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
   bool _clearingSystem = false;
   StreamSubscription<WebDavCacheEvent>? _cacheSub;
 
+  /// 扫盘代次：缓存事件会连续触发多次 _load，旧的那次晚回来不能覆盖新结果。
+  int _loadGeneration = 0;
+
   @override
   void initState() {
     super.initState();
@@ -57,10 +61,11 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
   }
 
   Future<void> _load() async {
+    final generation = ++_loadGeneration;
     final books = await WebDavCacheManager.listCachedBooks();
     final audio = await WebDavCacheManager.audioCacheBytes();
     final system = await WebDavCacheManager.systemCacheBytes();
-    if (!mounted) return;
+    if (!mounted || generation != _loadGeneration) return;
     setState(() {
       _books = books;
       _audioBytes = audio;
@@ -145,6 +150,8 @@ class _WebDavCacheManagePageState extends State<WebDavCacheManagePage> {
     }
     setState(() => _clearing = true);
     final ok = await WebDavCacheManager.deleteAll();
+    // 章节缓存是音频的派生物，存在缓存根目录的兄弟目录：清全部时一起清。
+    await WebDavChapters.clearAll();
     if (!mounted) return;
     setState(() => _clearing = false);
     _toast(ok ? 'webdav.cleared' : 'webdav.delete_failed', error: !ok);

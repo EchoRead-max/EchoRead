@@ -607,21 +607,27 @@ class WebDavStore {
 
   /// 用户自定义的封面文件；没设过返回 null。
   static Future<String?> loadCustomCover(String bookPath, {String? scopeKey}) async {
-    final key = _customCoverKey(bookPath);
-    final dir = await _customCoverDir(scopeKey);
-    for (final ext in const ['png', 'jpg']) {
-      final file = File('${dir.path}${Platform.pathSeparator}$key.$ext');
-      if (await file.exists()) return file.path;
+    try {
+      final key = _customCoverKey(bookPath);
+      final dir = await _customCoverDir(scopeKey);
+      for (final ext in const ['png', 'jpg']) {
+        final file = File('${dir.path}${Platform.pathSeparator}$key.$ext');
+        if (await file.exists()) return file.path;
+      }
+      // 旧版封面平铺在 custom_covers 下：兼容读一次（仅当前书库）。
+      if (scopeKey != null && scopeKey != currentScopeKey) return null;
+      final legacyDir = await _customCoverBaseDir();
+      if (legacyDir.path == dir.path) return null;
+      for (final ext in const ['png', 'jpg']) {
+        final file = File('${legacyDir.path}${Platform.pathSeparator}$key.$ext');
+        if (await file.exists()) return file.path;
+      }
+      return null;
+    } catch (e) {
+      // 目录解析失败（平台通道未就绪等）不能拖垮播放/书架：按没有自定义封面处理。
+      LogUtils.loge('WEBDAV', 'loadCustomCover failed: $e');
+      return null;
     }
-    // 旧版封面平铺在 custom_covers 下：兼容读一次（仅当前书库）。
-    if (scopeKey != null && scopeKey != currentScopeKey) return null;
-    final legacyDir = await _customCoverBaseDir();
-    if (legacyDir.path == dir.path) return null;
-    for (final ext in const ['png', 'jpg']) {
-      final file = File('${legacyDir.path}${Platform.pathSeparator}$key.$ext');
-      if (await file.exists()) return file.path;
-    }
-    return null;
   }
 
   static Future<void> clearCustomCover(String bookPath) async {
@@ -884,61 +890,89 @@ class WebDavStore {
   /// 书的分类标识（预设 key 或自定义名）；未分类返回 null。
   static String? categoryOf(String bookPath) {
     final map = _loadCategoryMap();
-    final value = map[_bookKey(bookPath)];
+    final key = _bookKey(bookPath);
+    final value = map[key];
     if (value != null) return value;
-    // 旧版没有书库前缀：兼容读一次。
-    return map[_legacyBookKey(bookPath)];
+    // 旧版没有书库前缀：首次读到当前书库时搬进隔离键。旧数据无法判断属于哪台
+    // 服务器，只能归给当前配置——留在旧键上会被以后连上的每台服务器共用。
+    final legacyKey = _legacyBookKey(bookPath);
+    if (key == legacyKey) return null;
+    final legacy = map[legacyKey];
+    if (legacy == null) return null;
+    map[key] = legacy;
+    map.remove(legacyKey);
+    _saveCategoryMap(map);
+    return legacy;
   }
 
   /// 设置书的分类（单选）。[id] 传 null 清除分类（回到未分类）。
   static void setBookCategory(String bookPath, String? id) {
     final map = _loadCategoryMap();
     final key = _bookKey(bookPath);
+    final legacyKey = _legacyBookKey(bookPath);
     if (id == null || id.isEmpty) {
       map.remove(key);
     } else {
       map[key] = id;
     }
+    // 清除/覆盖时旧版无隔离键也要一起处理：只删隔离键的话，读取仍会回退到旧值。
+    if (key != legacyKey) map.remove(legacyKey);
     _saveCategoryMap(map);
   }
 
   /// 书的自定义标签；没设过返回空列表。
   static List<String> tagsOf(String bookPath) {
-    final json = SPUtils.prefs?.getString(_keyBookTagMap);
-    if (json == null || json.isEmpty) return <String>[];
-    try {
-      final decoded = jsonDecode(json);
-      if (decoded is! Map) return <String>[];
-      final value = decoded[_bookKey(bookPath)] ?? decoded[_legacyBookKey(bookPath)];
-      if (value is! List) return <String>[];
-      return [
-        for (final item in value)
-          if (item is String && item.trim().isNotEmpty) item
-      ];
-    } catch (e) {
-      LogUtils.loge('WEBDAV', 'load book tags failed: $e');
-      return <String>[];
+    final map = _loadTagMap();
+    final key = _bookKey(bookPath);
+    var value = map[key];
+    if (value == null) {
+      // 旧版没有书库前缀：首次读到当前书库时搬进隔离键（同分类的迁移口径）。
+      final legacyKey = _legacyBookKey(bookPath);
+      if (key != legacyKey) {
+        final legacy = map[legacyKey];
+        if (legacy != null) {
+          map[key] = legacy;
+          map.remove(legacyKey);
+          _saveTagMap(map);
+          value = legacy;
+        }
+      }
     }
+    if (value is! List) return <String>[];
+    return [
+      for (final item in value)
+        if (item is String && item.trim().isNotEmpty) item
+    ];
   }
 
   /// 保存书的标签（空列表 = 清除标签）。
   static void setBookTags(String bookPath, List<String> tags) {
-    final json = SPUtils.prefs?.getString(_keyBookTagMap);
-    var map = <String, dynamic>{};
-    if (json != null && json.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(json);
-        if (decoded is Map) map = Map<String, dynamic>.from(decoded);
-      } catch (e) {
-        LogUtils.loge('WEBDAV', 'parse tag map failed: $e');
-      }
-    }
+    final map = _loadTagMap();
     final key = _bookKey(bookPath);
+    final legacyKey = _legacyBookKey(bookPath);
     if (tags.isEmpty) {
       map.remove(key);
     } else {
       map[key] = tags;
     }
+    // 清除/覆盖时旧版无隔离键也要一起处理，否则读取仍会回退到旧标签。
+    if (key != legacyKey) map.remove(legacyKey);
+    _saveTagMap(map);
+  }
+
+  static Map<String, dynamic> _loadTagMap() {
+    final json = SPUtils.prefs?.getString(_keyBookTagMap);
+    if (json == null || json.isEmpty) return <String, dynamic>{};
+    try {
+      final decoded = jsonDecode(json);
+      return decoded is Map ? Map<String, dynamic>.from(decoded) : <String, dynamic>{};
+    } catch (e) {
+      LogUtils.loge('WEBDAV', 'load book tags failed: $e');
+      return <String, dynamic>{};
+    }
+  }
+
+  static void _saveTagMap(Map<String, dynamic> map) {
     SPUtils.prefs?.setString(_keyBookTagMap, jsonEncode(map));
   }
 }

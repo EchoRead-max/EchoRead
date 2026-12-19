@@ -4,12 +4,13 @@ import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/webdav/webdav_douban.dart';
 import 'package:echoread/business/webdav/webdav_metadata.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
+import 'package:echoread/business/webdav/webdav_ximalaya.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 刮削：文件夹名解析、展示优先级、豆瓣接口解析。
+/// 刮削：文件夹名解析、展示优先级、豆瓣 / 喜马拉雅接口解析、自动匹配口径。
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -293,6 +294,205 @@ void main() {
       });
       expect(hit, isNull);
       expect(called, 0);
+    });
+
+    test('只去明写的卷 / 部 / 季标记：结尾的裸数字要有作者把关才去', () {
+      expect(WebDavMetadata.stripSequelMarks('二号首长第一部'), '二号首长');
+      expect(WebDavMetadata.stripSequelMarks('庆余年 第二季'), '庆余年');
+      expect(WebDavMetadata.stripSequelMarks('雪中悍刀行 上册'), '雪中悍刀行');
+      expect(WebDavMetadata.stripSequelMarks('凡人修仙传大结局'), '凡人修仙传');
+      expect(WebDavMetadata.stripSequelMarks('将夜（全十册）'), '将夜');
+      expect(WebDavMetadata.stripSequelMarks('唐砖1'), '唐砖1', reason: '裸数字可能就是书名的一部分（大明1566）');
+      expect(WebDavMetadata.stripSequelMarks('大明1566'), '大明1566');
+      expect(WebDavMetadata.stripSequelMarks('第一部'), '第一部', reason: '去掉以后空了就原样返回');
+      expect(WebDavMetadata.stripSequelMarks('1984'), '1984');
+
+      expect(WebDavMetadata.relaxedTitles('唐砖1'), ['唐砖1']);
+      expect(WebDavMetadata.relaxedTitles('唐砖1', guardedByAuthor: true), ['唐砖1', '唐砖']);
+      expect(WebDavMetadata.relaxedTitles('唐砖1：初入大唐', guardedByAuthor: true), ['唐砖1：初入大唐', '唐砖1', '唐砖']);
+      expect(WebDavMetadata.relaxedTitles('全职高手'), ['全职高手']);
+      expect(WebDavMetadata.relaxedTitles('全职高手', guardedByAuthor: true), ['全职高手']);
+    });
+
+    test('书名写法是不是一样：不看空格、标点、全角半角', () {
+      expect(WebDavMetadata.sameTitle('三体 Ⅱ', '三体2'), isTrue);
+      expect(WebDavMetadata.sameTitle('二号首长', '二号首长'), isTrue);
+      expect(WebDavMetadata.sameTitle('二号首长', '二号首长第一部'), isFalse, reason: '放宽一级才对上的不算一样');
+      expect(WebDavMetadata.sameTitle('', ''), isFalse);
+    });
+
+    test('autoMatch：整名搜不到、书名带「第一部」这类卷 / 部 / 季标记，去掉标记再搜一次', () async {
+      final seen = <String>[];
+      Future<List<DoubanBook>> fake(String keyword) async {
+        seen.add(keyword);
+        // 豆瓣的真实表现：搜「二号首长第一部」一个结果都不给，搜「二号首长」才有。
+        return keyword == '二号首长' ? [book('二号首长', '黄晓阳')] : [];
+      }
+
+      expect((await WebDavMetadata.autoMatch('二号首长第一部', search: fake))?.title, '二号首长');
+      expect(seen, ['二号首长第一部', '二号首长']);
+    });
+
+    test('autoMatch：放宽以后作者照样把关；有作者时裸数字也放宽；没标记的只搜一次', () async {
+      final seen = <String>[];
+      Future<List<DoubanBook>> fake(String keyword) async {
+        seen.add(keyword);
+        return [book('二号首长', '别人')];
+      }
+
+      expect(
+        await WebDavMetadata.autoMatch('X二号首长第一部_黄晓阳_某某_多人_完结', search: fake),
+        isNull,
+        reason: '同名另一人的书不贴',
+      );
+      expect(seen, ['二号首长第一部', '二号首长']);
+
+      seen.clear();
+      expect(
+        await WebDavMetadata.autoMatch('A唐砖1_孑与2_某某_单播_完结', search: (kw) async {
+          seen.add(kw);
+          return kw == '唐砖' ? [book('唐砖', '孑与2')] : [];
+        }),
+        isNotNull,
+      );
+      expect(seen, ['唐砖1', '唐砖']);
+
+      seen.clear();
+      expect(await WebDavMetadata.autoMatch('全职高手', search: (kw) async {
+        seen.add(kw);
+        return [];
+      }), isNull);
+      expect(seen, ['全职高手']);
+    });
+
+    test('面板里搜书：整名搜不到就去掉卷 / 部 / 季标记再搜一次；有结果就不放宽', () async {
+      final seen = <String>[];
+      Future<List<DoubanBook>> fake(String keyword) async {
+        seen.add(keyword);
+        return keyword == '二号首长' ? [book('二号首长', '黄晓阳')] : [];
+      }
+
+      expect((await WebDavMetadata.search('二号首长第一部', lookup: fake)).single.title, '二号首长');
+      expect(seen, ['二号首长第一部', '二号首长']);
+      seen.clear();
+      await WebDavMetadata.search('三体', lookup: (kw) async {
+        seen.add(kw);
+        return [book('三体', '刘慈欣')];
+      });
+      expect(seen, ['三体']);
+      expect(await WebDavMetadata.search('  ', lookup: fake), isEmpty);
+    });
+  });
+
+  group('豆瓣对不上时找喜马拉雅的同名专辑', () {
+    const cover = 'https://imagev2.xmcdn.com/a.jpeg!op_type=3&columns=480&rows=480';
+    XimalayaAlbum album(
+      String title, {
+      String id = '1',
+      String anchor = '',
+      String intro = '',
+      bool withCover = true,
+    }) =>
+        XimalayaAlbum(albumId: id, title: title, coverUrl: withCover ? cover : '', anchor: anchor, intro: intro);
+
+    test('专辑标题里有一段正好是书名才算同一张专辑；只是提到书名的不算，没封面的不用', () {
+      expect(
+        WebDavMetadata.pickAutoAlbum([album('【神作全集】二号首长｜官场｜第一季｜骆驼｜首席医官')], title: '二号首长第一部')
+            ?.albumId,
+        '1',
+      );
+      expect(WebDavMetadata.pickAutoAlbum([album('【官场神作】二号首长全集|精品多播权谋大戏', id: '2')], title: '二号首长第一部')?.albumId, '2');
+      expect(WebDavMetadata.pickAutoAlbum([album('二号首长 第一部', id: '3')], title: '二号首长第一部')?.albumId, '3');
+      expect(
+        WebDavMetadata.pickAutoAlbum(
+          [album('首长红人|仕途升迁|二号首长大秘'), album('走向深渊的秘书：二号首长的轨迹')],
+          title: '二号首长',
+        ),
+        isNull,
+        reason: '这两张是别的书，标题里捎带了书名',
+      );
+      expect(WebDavMetadata.pickAutoAlbum([album('二号首长', withCover: false)], title: '二号首长'), isNull);
+      expect(WebDavMetadata.pickAutoAlbum([album('将')], title: '将'), isNull, reason: '一个字的书名不自动用');
+      expect(WebDavMetadata.pickAutoAlbum(const [], title: '二号首长'), isNull);
+    });
+
+    test('autoMatchAlbum：整名搜不到就去掉卷 / 部 / 季标记再搜；都对不上给空；不到两个字不搜', () async {
+      final seen = <String>[];
+      Future<List<XimalayaAlbum>> fake(String keyword) async {
+        seen.add(keyword);
+        // 喜马拉雅这个接口匹配很死板：搜「二号首长第一部」是空的。
+        return keyword == '二号首长'
+            ? [album('【神作全集】二号首长｜官场｜第一季｜骆驼｜首席医官', id: '119155685', anchor: '有声的骆驼_骆驼')]
+            : [];
+      }
+
+      expect((await WebDavMetadata.autoMatchAlbum('二号首长第一部', search: fake))?.albumId, '119155685');
+      expect(seen, ['二号首长第一部', '二号首长']);
+      expect(await WebDavMetadata.autoMatchAlbum('全职高手', search: (kw) async => [album('全职高手异世崛起')]), isNull);
+      expect(await WebDavMetadata.autoMatchAlbum('将', search: fake), isNull);
+      expect(seen, hasLength(2), reason: '一个字的书名不发请求');
+    });
+
+    test('面板里搜专辑：整名有结果就只搜一次，没有才放宽；结果不做取舍', () async {
+      final seen = <String>[];
+      Future<List<XimalayaAlbum>> fake(String keyword) async {
+        seen.add(keyword);
+        return keyword == '二号首长' ? [album('首长红人|仕途升迁|二号首长大秘', id: '9')] : [];
+      }
+
+      expect((await WebDavMetadata.searchAlbums('二号首长第一部', lookup: fake)).single.albumId, '9');
+      expect(seen, ['二号首长第一部', '二号首长']);
+      seen.clear();
+      await WebDavMetadata.searchAlbums('全职高手', lookup: fake);
+      expect(seen, ['全职高手']);
+      expect(await WebDavMetadata.searchAlbums('  ', lookup: fake), isEmpty);
+    });
+
+    test('专辑 → 元数据：书名 / 作者 / 标签沿用原来的，换封面补简介；自动匹配不拿主播当演播', () async {
+      const fallback = WebDavMeta(
+        title: '二号首长第一部',
+        author: '',
+        description: '',
+        coverUrl: 'https://img3.doubanio.com/old.jpg',
+        narrator: '北冥有声',
+        genres: ['多人'],
+      );
+      final meta = await WebDavMetadata.fromXimalaya(
+        album('【神作全集】二号首长', anchor: '有声的骆驼_骆驼', intro: '截断的一小段'),
+        fallback: fallback,
+        fetchIntro: (albumId) async => '完整简介。',
+      );
+      expect(meta.title, '二号首长第一部');
+      expect(meta.author, '');
+      expect(meta.coverUrl, cover);
+      expect(meta.description, '完整简介。');
+      expect(meta.narrator, '北冥有声');
+      expect(meta.genres, ['多人']);
+    });
+
+    test('详情没给简介就退回搜索结果里那段；亲手挑的才把主播当演播；专辑没封面保留原封面', () async {
+      const fallback = WebDavMeta(title: '书', author: '', description: '', coverUrl: 'https://img3.doubanio.com/old.jpg');
+      final picked = await WebDavMetadata.fromXimalaya(
+        album('专辑', id: '5', anchor: '某某', intro: '截断的一小段', withCover: false),
+        fallback: fallback,
+        withNarrator: true,
+        fetchIntro: (albumId) async {
+          expect(albumId, '5');
+          return '';
+        },
+      );
+      expect(picked.description, '截断的一小段');
+      expect(picked.narrator, '某某');
+      expect(picked.coverUrl, 'https://img3.doubanio.com/old.jpg');
+
+      final noAnchor = await WebDavMetadata.fromXimalaya(
+        album('专辑', anchor: '', intro: ''),
+        fallback: fallback,
+        withNarrator: true,
+        fetchIntro: (_) async => '完整简介。',
+      );
+      expect(noAnchor.narrator, '');
+      expect(noAnchor.description, '完整简介。');
     });
   });
 

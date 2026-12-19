@@ -201,3 +201,13 @@ int _parseZh(String raw) {
   }
   return total + section + number;
 }
+
+/// 一串中文数字的值：`二十一` = 21、`十二` = 12、`二〇二四` = 2024。
+/// 只要有一个不是数字的字就返回 null。给集号识别用（文件名里的 `第十二回`）。
+int? parseZhNumeral(String raw) {
+  if (raw.isEmpty) return null;
+  for (final rune in raw.runes) {
+    if (rune > 0xFFFF || !_isZhNumeral(rune)) return null;
+  }
+  return _parseZh(raw);
+}

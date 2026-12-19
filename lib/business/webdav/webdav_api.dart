@@ -7,8 +7,8 @@ import 'package:echoread/business/webdav/webdav_book_files.dart' as book_files;
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_sort.dart';
 import 'package:easy_localization/easy_localization.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
-import 'package:meta/meta.dart';
 import 'package:xml/xml.dart';
 
 /// WebDAV 请求失败。文案已经本地化，可以直接展示给用户。

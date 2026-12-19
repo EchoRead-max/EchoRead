@@ -94,6 +94,7 @@ class WebDavDuplicatesPage extends StatelessWidget {
                                         label: title,
                                         radius: 8,
                                         iconSize: 16,
+                                        cacheWidth: 120,
                                       ),
                                     ),
                                   ),

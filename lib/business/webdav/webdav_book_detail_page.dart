@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:echoread/business/events/play_position_event.dart';
@@ -9,13 +8,22 @@ import 'package:echoread/business/utils/dialog_utils.dart';
 import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/utils/toast_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
-import 'package:echoread/business/webdav/webdav_audio_info.dart';
+import 'package:echoread/business/webdav/webdav_audio_embedded.dart';
+import 'package:echoread/business/webdav/webdav_audio_health.dart';
+import 'package:echoread/business/webdav/webdav_energy_saver.dart';
+import 'package:echoread/business/webdav/webdav_prefs.dart';
 import 'package:echoread/business/webdav/webdav_book_files.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_change_monitor.dart';
+import 'package:echoread/business/webdav/webdav_change_notice_bar.dart';
+import 'package:echoread/business/webdav/webdav_chapters.dart';
+import 'package:echoread/business/webdav/webdav_episode_order.dart';
+import 'package:echoread/business/webdav/webdav_file_sheet.dart';
 import 'package:echoread/business/webdav/webdav_match_sheet.dart';
 import 'package:echoread/business/webdav/webdav_metadata.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_network_ui.dart';
+import 'package:echoread/business/webdav/webdav_network.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
@@ -30,6 +38,10 @@ import 'package:just_audio/just_audio.dart' show ProcessingState;
 ///
 /// 多碟、上下册的书（音频放在子文件夹里）在这里连成一张列表，按文件夹分段显示，
 /// 播放时从头连着听到尾，顺序和文件夹名字的先后一致。
+///
+/// 整本书只有一个 M4B / MP3、章节写在文件里面的，章节目录替掉文件列表：点一章
+/// 直接跳过去，正在播的那一章高亮、显示章内进度。文件多的书不逐个翻章节，
+/// 长按某一集才看它里面的。
 ///
 /// 播放复用全局 [player]。播放中会变的东西（当前集、时间、进度、缓存数）各挂在
 /// 一个 ValueNotifier 上，只重绘对应的小块——章节多的书整页跟着进度流重建会明显卡。
@@ -57,6 +69,10 @@ class WebDavBookDetailPage extends StatefulWidget {
     if (truncated) return 'webdav.folders_truncated';
     return null;
   }
+
+  /// 测试用：换掉「开播」这一步，只记从哪一集的哪个位置开始播。
+  @visibleForTesting
+  static Future<bool> Function(int? fromIndex, double position)? playOverrideForTesting;
 
   @override
   State<WebDavBookDetailPage> createState() => _WebDavBookDetailPageState();
@@ -98,12 +114,54 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   final ValueNotifier<String> _playingKey = ValueNotifier<String>('');
   final ValueNotifier<PlayButtonState> _playState = ValueNotifier<PlayButtonState>(PlayButtonState.none);
   final ValueNotifier<String> _playingTime = ValueNotifier<String>('');
+
+  /// 进度所在的文件内位置（秒）：这本书在播就是实时位置，没在播是上次保存的进度。
+  /// 内嵌章节的章内进度跟着它走。
+  final ValueNotifier<double> _playPosition = ValueNotifier<double>(0);
+
+  /// 正在播的位置落在内嵌章节的第几章；当前文件没有内嵌章节时是 -1。
+  final ValueNotifier<int> _chapterIndex = ValueNotifier<int>(-1);
+
+  /// 内嵌章节：文件相对书目录的路径 → 章节表。只装读出过章节的文件。
+  final Map<String, List<WebDavChapter>> _chapters = {};
+
+  /// 试过读内嵌章节的文件（没有章节的也在里面），不为同一个文件读两次。
+  final Set<String> _chaptersTried = {};
+  int _chapterGeneration = 0;
+
+  /// 集号体检（缺集 / 重号 / 乱序）。文件名里认不出集号的书，它什么都不报。
+  EpisodeOrder? _episodeOrder;
+
+  /// 本书开了「按集号重排」：列表按集号排，条变成主色信息条（点开可关掉）。
+  bool _episodeSorted = false;
+
+  /// 服务器上的更新（比上回多了一集、换了文件）：列表上方挂一条提示。
+  WebDavChangeNotice? _changeNotice;
+
+  /// 新出现的那几集在 [_audioFiles] 里的下标（按播放顺序），第一个就是「新一集」。
+  List<int> _newIndices = const [];
+
+  /// 等重列完清单再挂出来的更新。
+  WebDavChangeNotice? _pendingChange;
+
+  /// 音频体检：清单上直接看出来的（0 字节）+ 手动「检查一遍」查出来的。
+  List<WebDavAudioIssue> _healthIssues = const [];
+  bool _healthScanning = false;
+  int _healthDone = 0;
+  int _healthTotal = 0;
+  bool _healthTruncated = false;
+  bool _healthServerIgnoredRange = false;
+  int _healthGeneration = 0;
+
   final ValueNotifier<bool> _downloading = ValueNotifier<bool>(false);
 
   StreamSubscription<PlayStatusEvent>? _statusSub;
   StreamSubscription<PlayPositionEvent>? _positionSub;
   StreamSubscription<WebDavCacheEvent>? _cacheSub;
   int _loadGeneration = 0;
+
+  /// 缓存统计代次：下载事件会连续触发，旧统计晚回来不能盖掉新结果。
+  int _cacheCountGeneration = 0;
 
   /// 元数据保存的代次：简介是异步补的，晚到的旧书简介不能盖到新选择上。
   int _metaApplyGeneration = 0;
@@ -128,11 +186,16 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
         scopeKey: eventScope,
         bookPath: event.playItemID ?? extras?['webdavBookPath'] as String? ?? '',
       );
-      if (!_isSameIdentity(eventIdentity)) return;
+      if (!_isSameIdentity(eventIdentity)) {
+        // 别的书在播：这里退回按保存的进度显示。
+        _syncChapter();
+        return;
+      }
       _playingKey.value =
           extras?['webdavFilePath'] as String? ?? extras?['webdavFileName'] as String? ?? '';
       _playingTime.value =
           '${AppUi.formatSeconds(event.currentSyncDuration ?? 0)} / ${AppUi.formatSeconds(player.duration?.inMilliseconds.toDouble() ?? 0)}';
+      _syncChapter(position: event.currentSyncDuration);
       // 头部的「已听到」不用跟着进度流走，每 5 秒对齐一次落盘的进度即可。
       final now = DateTime.now();
       if (now.difference(_lastProgressRefresh).inSeconds >= 5) {
@@ -167,6 +230,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     _playingKey.dispose();
     _playState.dispose();
     _playingTime.dispose();
+    _playPosition.dispose();
+    _chapterIndex.dispose();
     _downloading.dispose();
     super.dispose();
   }
@@ -181,16 +246,25 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     final now = WebDavPlayback.nowPlaying();
     _playingKey.value =
         now == null || !_isSameIdentity(now.identity) ? '' : now.filePath;
+    _syncChapter();
   }
 
   void _reloadProgress() {
     _progress.value = WebDavStore.loadProgress(widget.bookPath, scopeKey: _scopeKey);
+    _syncChapter();
   }
 
   // ---------------------------------------------------------------- 加载
 
   Future<void> _load({bool force = false}) async {
     final generation = ++_loadGeneration;
+    // 还在飞的章节读取作废（重新列目录后文件清单可能变了）。
+    _chapterGeneration++;
+    if (force) {
+      // 服务器上的文件可能换过内容：旧章节列表（按相对路径缓存）不能继续用。
+      _chapters.clear();
+      _chaptersTried.clear();
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -203,8 +277,15 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       final cover = WebDavPlayback.pickCoverEntry(top);
       if (cover != null) WebDavStore.saveCoverHref(widget.bookPath, cover.hrefPath);
       final subfolders = top.where((entry) => entry.isCollection).toList(growable: false);
+      final sortOn = WebDavPrefs.episodeSortOf(widget.bookPath, scopeKey: _scopeKey);
+      final sorted = sortOn ? resortFilesByEpisode(playlist.files, playlist.groups) : playlist.files;
       setState(() {
-        _audioFiles = playlist.files;
+        _episodeSorted = sortOn;
+        _audioFiles = sorted;
+        _episodeOrder = analyzeEpisodes(sorted, widget.bookPath);
+        _healthIssues = WebDavAudioHealth.zeroByteOf(sorted);
+        _healthTruncated = false;
+        _healthServerIgnoredRange = false;
         _rows = _buildRows(playlist.groups);
         _truncated = !playlist.complete;
         _subfolders = subfolders;
@@ -218,9 +299,13 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
             : null;
       });
       _reloadProgress();
+      _applyPendingChange();
       await _refreshCacheCount();
-      // 列完目录再刮：刮削要走网络，别耽误书先出来。
+      // 章节和刮削都要走网络，都不耽误书先出来。
+      unawaited(_loadChapters(hasDirCover: cover != null));
       unawaited(_autoMatch());
+      // 服务器上是不是添了新的一集：只问目录的标识，没变就不列。
+      unawaited(_watchServerChanges(generation, top: top, files: playlist.files, force: force));
     } catch (e) {
       // 列不出目录（多半是断网）：退回本地已缓存的文件，能听多少听多少。
       final offlineEntries = await WebDavCacheManager.loadCachedEntries(widget.bookPath, scopeKey: _scopeKey);
@@ -229,8 +314,14 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       if (audio.isNotEmpty) {
         final summary = await WebDavCacheManager.cacheSummaryOf(widget.bookPath, scopeKey: _scopeKey);
         if (!mounted || generation != _loadGeneration) return;
+        final sorted = WebDavPrefs.episodeSortOf(widget.bookPath, scopeKey: _scopeKey)
+            ? resortFilesByEpisode(audio, null)
+            : audio;
         setState(() {
-          _audioFiles = audio;
+          _episodeSorted = WebDavPrefs.episodeSortOf(widget.bookPath, scopeKey: _scopeKey);
+          _audioFiles = sorted;
+          _episodeOrder = analyzeEpisodes(sorted, widget.bookPath);
+          _healthIssues = WebDavAudioHealth.zeroByteOf(sorted);
           _rows = [for (var i = 0; i < audio.length; i++) (title: '', index: i)];
           _truncated = false;
           _subfolders = const [];
@@ -242,6 +333,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
           _loading = false;
         });
         _reloadProgress();
+        // 离线：只认缓存里已有的章节目录和缓存过的整份文件。
+        unawaited(_loadChapters(hasDirCover: false));
         return;
       }
       final message = e is WebDavException ? e.message : e.toString();
@@ -268,8 +361,9 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   }
 
   Future<void> _refreshCacheCount() async {
+    final generation = ++_cacheCountGeneration;
     final summary = await WebDavCacheManager.cacheSummaryOf(widget.bookPath, scopeKey: _scopeKey);
-    if (!mounted) return;
+    if (!mounted || generation != _cacheCountGeneration) return;
     setState(() {
       _cacheDone = summary?.cached ?? 0;
       // 清单里记的总数比当前列表大（文件夹视图只缓存了一部分的那类）时以列表为准。
@@ -279,7 +373,14 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
 
   // ---------------------------------------------------------------- 播放
 
-  Future<bool> _play({int? fromIndex, bool fromStart = false, bool resume = false}) async {
+  Future<bool> _play({
+    int? fromIndex,
+    bool fromStart = false,
+    bool resume = false,
+    double position = 0,
+  }) async {
+    final override = WebDavBookDetailPage.playOverrideForTesting;
+    if (override != null) return override(fromIndex, position);
     final files = _audioFiles;
     if (files.isEmpty) return false;
     final index = fromIndex ?? 0;
@@ -293,7 +394,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
         player.processingState != ProcessingState.idle) {
       // seekTo 在队列失效时会内部重载：失败不能静默，否则用户点了某一集
       // 既没跳过去也没提示。
-      final seeked = await WebDavPlayback.seekTo(index);
+      final seeked = await WebDavPlayback.seekTo(index, position: position);
       if (!seeked) {
         if (mounted) ToastUtils.showError(context, 'webdav.play_failed'.tr());
         return false;
@@ -311,6 +412,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
       bookName: widget.bookName,
       audioFiles: files,
       startIndex: index,
+      seekSeconds: position,
       autoPlay: true,
       resume: resume && fromIndex == null && !fromStart,
       // 部分列表的两种来源：离线兜底子集、目录截断——都不能当完整书，
@@ -553,26 +655,42 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   }
 
   /// 打开书时自动刮一次：还没匹配过的书，按认出来的书名去豆瓣找，书名和作者都对得上的
-  /// 那条直接用上（封面、出版年、简介）。对不上就不动，留给用户自己挑，下次打开也不再搜。
+  /// 那条直接用上（封面、出版年、简介）。书名带着「第一部」这类卷号、整名搜不到的，
+  /// 去掉卷号再搜一次；豆瓣没有（多半是有声书才有的名字）就去喜马拉雅找同名专辑，
+  /// 只补封面和简介。都对不上就不动，留给用户自己挑，下次打开也不再搜。
   Future<void> _autoMatch() async {
     if (_hasSavedMeta || WebDavMetadata.autoChecked(widget.bookPath)) return;
     final generation = _loadGeneration;
+    final folderMeta = WebDavMetadata.display(widget.bookPath, widget.bookName);
     try {
-      final hit = await WebDavMetadata.autoMatch(widget.bookName);
+      final result = await WebDavMetadata.autoMatchAny(widget.bookName);
       if (!mounted || generation != _loadGeneration) return;
-      if (hit == null) {
-        WebDavMetadata.markAutoChecked(widget.bookPath);
+      final hit = result.hit;
+      if (hit != null) {
+        // 这期间用户自己挑过了就以用户的为准。
+        if (_hasSavedMeta) return;
+        var meta = WebDavMetadata.fromDouban(hit, fallback: folderMeta);
+        // 书名写法不一样的（放宽一级才对上：目录叫「第二部」，豆瓣那条是整部书的条目）：
+        // 封面、作者、简介用豆瓣的，书名仍叫目录里的名字——不然「第二部」「第三部」
+        // 在书架上会变成同一个名字。
+        if (!WebDavMetadata.sameTitle(hit.title, folderMeta.title)) meta = meta.copyWith(title: folderMeta.title);
+        await _applyMeta(meta, hit.subjectId, quiet: true);
+        return;
+      }
+      final album = result.album;
+      // 两边都明确没有：记一笔，下次不再白搜。任一源失败则不记，下次重试。
+      if (album == null) {
+        if (!result.failed) WebDavMetadata.markAutoChecked(widget.bookPath);
         return;
       }
       // 这期间用户自己挑过了就以用户的为准。
       if (_hasSavedMeta) return;
-      await _applyMeta(
-        WebDavMetadata.fromDouban(hit, fallback: WebDavMetadata.guessFromName(widget.bookName)),
-        hit.subjectId,
-        quiet: true,
-      );
+      final meta = await WebDavMetadata.fromXimalaya(album, fallback: folderMeta);
+      if (!mounted || generation != _loadGeneration || _hasSavedMeta) return;
+      WebDavMetadata.save(widget.bookPath, meta);
+      setState(() => _meta = meta);
     } catch (_) {
-      // 断网、豆瓣没正常响应：不记，下次打开再试。
+      // 兜底：断网、解析异常等。不记 autoChecked，下次打开再试。
     }
   }
 
@@ -718,6 +836,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                           width: 120,
                           height: 160,
                           child: BookCover(
+                            // 封面地址变了（取到了内嵌封面）要整个重来，它自己只在换书时重载。
+                            key: ValueKey<String>('detail_cover_${WebDavStore.loadCoverHref(widget.bookPath, scopeKey: _scopeKey)}'),
                             bookPath: widget.bookPath,
                             config: widget.config,
                             scopeKey: _scopeKey,
@@ -725,6 +845,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                             label: _displayTitle,
                             radius: 16,
                             iconSize: 40,
+                            cacheWidth: 360,
                           ),
                         ),
                       ),
@@ -755,7 +876,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                             runSpacing: 6,
                             children: [
                               AppChip(
-                                'webdav.chapter_count'.tr(namedArgs: {'n': '${_audioFiles.length}'}),
+                                _chapterCountLabel(),
                                 color: Theme.of(context).colorScheme.primary,
                                 icon: Icons.headphones_rounded,
                               ),
@@ -776,29 +897,11 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                               ],
                             ),
                           ],
+                          // 头图不放播放按钮：底部续播栏一直挂着同一个动作，头图这块留给简介。
                           ValueListenableBuilder<WebDavProgress?>(
                             valueListenable: _progress,
                             builder: (context, progress, _) => _buildProgressBlock(context, progress),
                           ),
-                          // 珊瑚色主操作：继续收听 / 开始播放（与底部续播栏同一动作）。
-                          if (_audioFiles.isNotEmpty) ...[
-                            const SizedBox(height: 14),
-                            ValueListenableBuilder<WebDavProgress?>(
-                              valueListenable: _progress,
-                              builder: (context, progress, _) => ValueListenableBuilder<PlayButtonState>(
-                                valueListenable: _playState,
-                                builder: (context, state, _) {
-                                  final (label, icon) = _mainAction(state, progress);
-                                  return AppGradientButton(
-                                    key: const ValueKey<String>('detail_header_action'),
-                                    label: label,
-                                    icon: icon,
-                                    onTap: state == PlayButtonState.loading ? null : _onMainAction,
-                                  );
-                                },
-                              ),
-                            ),
-                          ],
                         ],
                       ),
                     ),
@@ -857,11 +960,23 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
 
   Widget _buildProgressBlock(BuildContext context, WebDavProgress? progress) {
     final primary = Theme.of(context).colorScheme.primary;
+    final embedded = _bookChapters;
+    final total = embedded == null ? 0.0 : _totalDurationOf(embedded);
     if (progress == null || progress.fileCount == 0) {
       return Padding(
         padding: const EdgeInsets.only(top: 12),
-        child: Text('webdav.not_started'.tr(), style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(context))),
+        child: Text(
+          // 整本是一份带章节的音频：没开始听时先把「多少章、多长」报出来。
+          total > 0
+              ? 'webdav.chapter_total'.tr(namedArgs: {'n': '${embedded!.length}', 't': AppUi.formatSeconds(total)})
+              : 'webdav.not_started'.tr(),
+          style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(context)),
+        ),
       );
+    }
+    // 整本是一份音频：按章节报位置比「1/1 · 03:12:45」有用得多。
+    if (embedded != null && embedded.isNotEmpty && !progress.isFinished) {
+      return _buildBookProgressBlock(context, progress, embedded);
     }
     final finished = progress.isFinished;
     final index = _displayIndex(progress);
@@ -953,18 +1068,36 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
   }
 
   List<Widget> _buildChapterSlivers(BuildContext context) {
+    final embedded = _bookChapters;
     return [
       SliverToBoxAdapter(
         child: Padding(
           padding: const EdgeInsets.fromLTRB(AppUi.gutter, 20, AppUi.gutter, 8),
-          child: AppSectionTitle('webdav.chapter_list'.tr(), trailing: '${_audioFiles.length}'),
+          child: AppSectionTitle(
+            'webdav.chapter_list'.tr(),
+            trailing: '${embedded?.length ?? _audioFiles.length}',
+          ),
         ),
       ),
+      if (embedded != null)
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(AppUi.gutter, 0, AppUi.gutter, 4),
+            child: _buildEmbeddedFileHeader(context, _audioFiles.first),
+          ),
+        ),
+      if (embedded == null && (_episodeOrder?.hasAnomaly == true || _episodeSorted))
+        SliverToBoxAdapter(child: _buildEpisodeWarning(context)),
+      if (_healthIssues.isNotEmpty || _healthScanning)
+        SliverToBoxAdapter(child: _buildHealthWarning(context)),
+      if (_changeNotice != null)
+        SliverToBoxAdapter(child: _buildChangeNotice(context)),
       SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: AppUi.gutter),
         sliver: SliverList.builder(
-          itemCount: _rows.length,
+          itemCount: embedded?.length ?? _rows.length,
           itemBuilder: (context, index) {
+            if (embedded != null) return _buildEmbeddedChapterRow(context, embedded, index);
             final row = _rows[index];
             return row.index < 0 ? _buildGroupHeader(context, row.title) : _buildChapterRow(context, row.index);
           },
@@ -1058,73 +1191,701 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     ];
   }
 
-  /// 这一集的音频信息：已缓存就从本地文件头解析，没缓存提示先缓存。
-  Future<void> _showAudioInfo(WebDavEntry file) async {
-    final key = file.relPathUnder(widget.bookPath);
-    final dir = await WebDavCacheManager.existingBookDir(widget.bookPath, scopeKey: _scopeKey);
-    File? local;
-    if (dir != null) {
-      final path = WebDavCacheManager.localFilePath(dir, key);
-      final file2 = File(path);
-      if (await file2.exists()) local = file2;
+  // ---------------------------------------------------------------- 更新提示
+
+  /// 服务器上的更新：先看后台有没有查到过（书架横幅那条），再自己增量查一次。
+  /// 查出变化时监控已经把新清单放进目录缓存，重列一遍列表就是新的。
+  Future<void> _watchServerChanges(
+    int generation, {
+    required List<WebDavEntry> top,
+    required List<WebDavEntry> files,
+    required bool force,
+  }) async {
+    final monitor = WebDavChangeMonitor.instance;
+    final seen = monitor.takeNotice(widget.config, widget.bookPath);
+    if (seen != null && mounted) _showChangeNotice(seen);
+    await monitor.observeBook(widget.config, widget.bookPath, top: top, files: files);
+    if (!mounted || generation != _loadGeneration) return;
+    final change = await monitor.checkBook(widget.config, widget.bookPath, minGap: force ? Duration.zero : null);
+    if (!mounted || generation != _loadGeneration || change == null || !change.hasChanges) return;
+    final notice = monitor.takeNotice(widget.config, widget.bookPath);
+    if (notice == null) return;
+    setState(() => _pendingChange = notice);
+    await _load();
+  }
+
+  /// 把等着的更新挂出来：新出现的集在重列后的清单里找得到才给「从新一集听」。
+  void _applyPendingChange() {
+    final notice = _pendingChange;
+    if (notice == null) return;
+    _pendingChange = null;
+    _showChangeNotice(notice);
+  }
+
+  void _showChangeNotice(WebDavChangeNotice notice) {
+    final wanted = notice.added.toSet();
+    final indices = <int>[
+      for (var i = 0; i < _audioFiles.length; i++)
+        if (wanted.contains(_audioFiles[i].hrefPath)) i,
+    ];
+    setState(() {
+      _changeNotice = notice;
+      _newIndices = indices;
+    });
+  }
+
+  Widget _buildChangeNotice(BuildContext context) {
+    final first = _newIndices.isEmpty ? null : _newIndices.first;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AppUi.gutter, 0, AppUi.gutter, 8),
+      child: WebDavChangeNoticeBar(
+        notice: _changeNotice!,
+        showTitle: false,
+        actionLabel: first == null ? null : 'webdav.change_play_new',
+        onAction: first == null ? null : () => _play(fromIndex: first),
+        onDismiss: () => setState(() {
+          _changeNotice = null;
+          _newIndices = const [];
+        }),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------- 音频体检
+
+  /// 「检查一遍」：读每个文件的开头认一认是不是音频。逐个发请求，不并发打
+  /// 服务器；最多查前 100 个。离线时不查。
+  Future<void> _startHealthScan({bool deep = false}) async {
+    if (_healthScanning) return;
+    if (WebDavEnergySaver.blocking) {
+      ToastUtils.showInfo(context, 'webdav.energy_low_power'.tr());
+      return;
     }
-    if (!mounted) return;
-    final info = local == null ? null : WebDavAudioInfo.parseFile(local.path);
+    if (WebDavNetwork.isOffline) {
+      ToastUtils.showInfo(context, 'webdav.health_offline'.tr());
+      return;
+    }
+    final generation = ++_healthGeneration;
+    final files = _audioFiles;
+    setState(() {
+      _healthScanning = true;
+      _healthDone = 0;
+      _healthTotal = files.length;
+    });
+    final report = await WebDavAudioHealth.scan(
+      WebDavApi(widget.config),
+      files,
+      onProgress: (done, total) {
+        if (!mounted || generation != _healthGeneration) return;
+        setState(() {
+          _healthDone = done;
+          _healthTotal = total;
+        });
+      },
+      deep: deep,
+    );
+    if (!mounted || generation != _healthGeneration) return;
+    setState(() {
+      _healthScanning = false;
+      _healthIssues = report.issues;
+      _healthTruncated = report.truncated;
+      _healthServerIgnoredRange = report.serverIgnoredRange;
+    });
+    if (report.isEmpty && mounted) ToastUtils.showInfo(context, 'webdav.health_none'.tr());
+  }
+
+  Widget _buildHealthWarning(BuildContext context) {
+    final color = AppUi.warning(context);
+    final radius = BorderRadius.circular(12);
+    final title = _healthScanning
+        ? 'webdav.health_scanning'.tr(namedArgs: {'done': '$_healthDone', 'total': '$_healthTotal'})
+        : 'webdav.health_suspicious'.tr(namedArgs: {'n': '${_healthIssues.length}'});
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AppUi.gutter, 0, AppUi.gutter, 8),
+      child: Material(
+        color: AppUi.tint(context, color, 0.14),
+        borderRadius: radius,
+        child: InkWell(
+          key: const ValueKey<String>('detail_health_warning'),
+          borderRadius: radius,
+          onTap: _healthScanning ? null : () => _showHealthIssues(context),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+            // 标题一行、按钮一行：文案再长也只会折行，不会把条挤爆。
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    _healthScanning
+                        ? SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2, color: color),
+                          )
+                        : Icon(Icons.bug_report_rounded, size: 18, color: color),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        title,
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: color),
+                      ),
+                    ),
+                    if (!_healthScanning) Icon(Icons.chevron_right_rounded, size: 20, color: color),
+                  ],
+                ),
+                if (!_healthScanning)
+                  Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 4,
+                    runSpacing: 2,
+                    children: [
+                      TextButton(
+                        key: const ValueKey<String>('detail_health_scan'),
+                        onPressed: _startHealthScan,
+                        child: Text('webdav.health_scan'.tr()),
+                      ),
+                      TextButton(
+                        key: const ValueKey<String>('detail_health_deep'),
+                        onPressed: () => _startHealthScan(deep: true),
+                        child: Text('webdav.health_deep'.tr()),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 哪几个文件、什么毛病。
+  Future<void> _showHealthIssues(BuildContext context) async {
+    final issues = _healthIssues;
+    final secondary = AppUi.textSecondary(context);
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
-        title: Text(
-          WebDavPlayback.displayName(file.name),
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 16),
-        ),
+        title: Text('webdav.health_suspicious'.tr(namedArgs: {'n': '${issues.length}'}),
+            style: const TextStyle(fontSize: 16)),
         contentPadding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
-        content: info == null
-            ? Text(
-                'webdav.audio_info_unavailable'.tr(),
-                style: TextStyle(fontSize: 13, height: 1.5, color: AppUi.textSecondary(dialogContext)),
-              )
-            : Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  for (final (label, value) in [
-                    ('webdav.audio_codec', info.codec),
-                    ('webdav.audio_sample_rate', '${info.sampleRate} Hz'),
-                    ('webdav.audio_bitrate', info.bitrateKbps > 0 ? '${info.bitrateKbps} kbps' : '—'),
-                    ('webdav.audio_channels', info.channels == 1 ? 'webdav.audio_mono'.tr() : 'webdav.audio_stereo'.tr()),
-                    if (file.contentLength != null) ('webdav.audio_size', AppUi.formatBytes(file.contentLength!)),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 88,
-                            child: Text(
-                              label.tr(),
-                              style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(dialogContext)),
-                            ),
-                          ),
-                          Expanded(
-                            child: Text(
-                              value,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                                color: AppUi.textPrimary(dialogContext),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Flexible(
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final issue in issues)
+                      Padding(
+                        key: ValueKey<String>('detail_health_issue_${issue.hrefPath}'),
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Text.rich(
+                          TextSpan(
+                            children: [
+                              TextSpan(
+                                text: WebDavPlayback.displayName(issue.name),
+                                style: TextStyle(
+                                    fontSize: 14, fontWeight: FontWeight.w600, color: AppUi.textPrimary(dialogContext)),
                               ),
-                            ),
+                              TextSpan(
+                                text: ' · ${issue.reasonKey.tr()}',
+                                style: TextStyle(fontSize: 13, color: secondary),
+                              ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
+            ),
+            if (_healthTruncated)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  'webdav.health_truncated'.tr(namedArgs: {'n': '${WebDavAudioHealth.maxFilesPerScan}'}),
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: secondary),
+                ),
+              ),
+            if (_healthServerIgnoredRange)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  'webdav.health_no_range'.tr(),
+                  style: TextStyle(fontSize: 12.5, height: 1.5, color: secondary),
+                ),
+              ),
+            const SizedBox(height: 10),
+            Text(
+              'webdav.health_hint'.tr(),
+              style: TextStyle(fontSize: 12.5, height: 1.5, color: secondary),
+            ),
+          ],
+        ),
         actions: [
           TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: Text('webdav.confirm'.tr())),
         ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------- 集号体检
+
+  /// 行首的号：文件名里认出集号的用集号（缺了一集时，后面的集不会都往前挪一位）；
+  /// 文件名本身就只是这个号的，标题里已经有了，行首留空；没认出集号的书按顺序编；
+  /// 认出集号的书里偏偏没写集号的那个，写一横。
+  String _rowNumber(int index, WebDavEntry file) {
+    final order = _episodeOrder;
+    final number = order?.numbers[index];
+    if (number == null) return order?.numbered == true ? '—' : '${index + 1}';
+    return WebDavPlayback.displayName(file.name) == number.text ? '' : number.text;
+  }
+
+  /// 缺集 / 重号 / 乱序：列表上方一条提示，点开看是哪几集。只提醒，不改排序。
+  Widget _buildEpisodeWarning(BuildContext context) {
+    final order = _episodeOrder!;
+    final sortedOnly = _episodeSorted;
+    final color = sortedOnly ? Theme.of(context).colorScheme.primary : AppUi.warning(context);
+    final parts = [
+      if (order.missing.isNotEmpty) 'webdav.episode_missing'.tr(namedArgs: {'n': '${order.missing.length}'}),
+      if (order.duplicates.isNotEmpty) 'webdav.episode_duplicates'.tr(namedArgs: {'n': '${order.duplicates.length}'}),
+      if (order.outOfOrder.isNotEmpty) 'webdav.episode_out_of_order'.tr(namedArgs: {'n': '${order.outOfOrder.length}'}),
+    ];
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AppUi.gutter, 0, AppUi.gutter, 8),
+      child: Material(
+        color: AppUi.tint(context, color, 0.14),
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          key: const ValueKey<String>('detail_episode_warning'),
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => _showEpisodeIssues(context, order),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                sortedOnly ? Icon(Icons.swap_vert_rounded, size: 18, color: color) : Icon(Icons.warning_amber_rounded, size: 18, color: color),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    sortedOnly
+                        ? 'webdav.episode_sort_applied'.tr()
+                        : '${'webdav.episode_anomaly'.tr()} · ${parts.join(' · ')}',
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: color),
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, size: 20, color: color),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 异常详情：缺哪几集、哪几集重号、哪几集排错了位置。
+  Future<void> _showEpisodeIssues(BuildContext context, EpisodeOrder order) async {
+    final secondary = AppUi.textSecondary(context);
+    final sorted = WebDavPrefs.episodeSortOf(widget.bookPath, scopeKey: _scopeKey);
+    final rows = <(String, String)>[
+      if (order.missing.isNotEmpty)
+        ('webdav.episode_missing_list', formatEpisodeNumbers(order.missing)),
+      if (order.duplicates.isNotEmpty)
+        ('webdav.episode_duplicate_list', formatEpisodeNumbers(order.duplicates)),
+      if (order.outOfOrder.isNotEmpty)
+        ('webdav.episode_out_of_order_list', formatEpisodeNumbers(order.outOfOrder)),
+    ];
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('webdav.episode_anomaly'.tr(), style: const TextStyle(fontSize: 16)),
+        contentPadding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final (key, list) in rows)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Text(
+                  key.tr(namedArgs: {'list': list}),
+                  key: ValueKey<String>('detail_episode_issue_$key'),
+                  style: TextStyle(fontSize: 14, height: 1.5, color: AppUi.textPrimary(dialogContext)),
+                ),
+              ),
+            const SizedBox(height: 10),
+            Text(
+              sorted ? 'webdav.episode_sort_applied'.tr() : 'webdav.episode_anomaly_hint'.tr(),
+              style: TextStyle(fontSize: 12.5, height: 1.5, color: secondary),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey<String>('episode_sort_toggle'),
+            onPressed: () async {
+              Navigator.of(dialogContext).pop();
+              // 写完再刷新：开关落盘是异步的，立刻 _load 会读到旧值。
+              await WebDavPrefs.setEpisodeSort(widget.bookPath, !sorted, scopeKey: _scopeKey);
+              _load();
+            },
+            child: Text((sorted ? 'webdav.episode_sort_remove' : 'webdav.episode_sort_apply').tr()),
+          ),
+          TextButton(onPressed: () => Navigator.of(dialogContext).pop(), child: Text('webdav.confirm'.tr())),
+        ],
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------- 内嵌章节
+
+  String _keyOf(WebDavEntry file) => file.relPathUnder(widget.bookPath);
+
+  /// 整本书只有一个音频文件、它里面带章节：章节目录替掉文件列表。
+  List<WebDavChapter>? get _bookChapters {
+    if (_audioFiles.length != 1) return null;
+    return _chapters[_keyOf(_audioFiles.first)];
+  }
+
+  /// 头图上的小标签：几集，或者（整本一份带章节的音频）几章。
+  String _chapterCountLabel() {
+    final embedded = _bookChapters;
+    return embedded == null
+        ? 'webdav.chapter_count'.tr(namedArgs: {'n': '${_audioFiles.length}'})
+        : 'webdav.embedded_count'.tr(namedArgs: {'n': '${embedded.length}'});
+  }
+
+  /// 多大的单文件才值得主动去翻章节。
+  static const int _bigFileBytes = 50 * 1024 * 1024;
+
+  /// 文件多的书一次最多主动读几个文件的章节（其余长按再读）。
+  static const int _autoProbeLimit = 8;
+
+  /// 读内嵌章节。只有一个文件的书（整本一个 M4B / MP3）一定读；文件多的书只看
+  /// 个头大的（几十 MB 的单文件多半带章节）和正在播的那个，其余长按时现读。
+  /// 目录里没有封面图的，顺手看文件里有没有内嵌封面。
+  Future<void> _loadChapters({required bool hasDirCover}) async {
+    final generation = ++_chapterGeneration;
+    // 上次读不了的（断网、超时）这次再试；读出章节了的留着。
+    _chaptersTried.removeWhere((key) => !_chapters.containsKey(key));
+    final files = _audioFiles;
+    if (files.isEmpty) return;
+    // 之前取过的内嵌封面（系统缓存清掉后本地那份没了）：再放回去。
+    if (!hasDirCover && await _restoreEmbeddedCover() && mounted) setState(() {});
+    if (!mounted || generation != _chapterGeneration) return;
+    final now = WebDavPlayback.nowPlaying();
+    final playingKey = now != null && _isSameIdentity(now.identity)
+        ? now.filePath
+        : _progress.value?.filePath ?? '';
+    var probed = 0;
+    for (final file in files) {
+      if (probed >= _autoProbeLimit) break;
+      final key = _keyOf(file);
+      if (_chaptersTried.contains(key)) continue;
+      final wanted = files.length == 1 || key == playingKey || (file.contentLength ?? 0) >= _bigFileBytes;
+      if (!wanted) continue;
+      _chaptersTried.add(key);
+      probed++;
+      final result = await WebDavChapters.loadFile(
+        config: widget.config,
+        bookPath: widget.bookPath,
+        entry: file,
+        allowNetwork: !_offline,
+        withCover: !hasDirCover,
+      );
+      if (!mounted || generation != _chapterGeneration) return;
+      // 读不了：这次不再试，下次打开详情页再读。
+      if (result == null) continue;
+      if (result.chapters.length >= 2) setState(() => _chapters[key] = result.chapters);
+      _syncChapter();
+      if (!hasDirCover && result.cover != null) {
+        hasDirCover = true; // 一本有一张就够
+        final adopted = await WebDavChapters.registerEmbeddedCover(
+          config: widget.config,
+          bookPath: widget.bookPath,
+          entry: file,
+          cover: result.cover!,
+        );
+        if (adopted != null && mounted) {
+          // 这本书之前取封面失败过（那会儿还没图）：清掉记录，书架下次重建会重新取。
+          BookCover.resetFailures(scopeKey: _scopeKey);
+          setState(() {});
+        }
+      }
+    }
+  }
+
+  /// 这本书的封面地址记的是内嵌封面、本地那份却没了（系统缓存清掉了）：从章节
+  /// 缓存里再把封面放回去。放回去了返回 true。
+  Future<bool> _restoreEmbeddedCover() async {
+    final saved = WebDavStore.loadCoverHref(widget.bookPath, scopeKey: _scopeKey);
+    if (saved == null || !saved.startsWith(WebDavChapters.embeddedCoverPrefix)) return false;
+    if (await WebDavCacheManager.cachedCoverFile(saved, scopeKey: _scopeKey) != null) return false;
+    for (final file in _audioFiles) {
+      if (WebDavChapters.embeddedCoverHref(_scopeKey, file.hrefPath) != saved) continue;
+      final restored = await WebDavChapters.adoptEmbeddedCover(
+        config: widget.config,
+        bookPath: widget.bookPath,
+        entry: file,
+      );
+      if (restored != null) return true;
+    }
+    return false;
+  }
+
+  /// 正在播的位置落在内嵌章节的第几章；没在播时按保存的进度算。
+  void _syncChapter({double? position}) {
+    final now = WebDavPlayback.nowPlaying();
+    final playing =
+        now != null && _isSameIdentity(now.identity) && player.processingState != ProcessingState.idle;
+    final progress = _progress.value;
+    final key = playing ? now.filePath : progress?.filePath ?? '';
+    final seconds = playing ? (position ?? player.position.inMilliseconds / 1000) : progress?.positionInFile ?? 0;
+    final chapters = _chapters[key];
+    _playPosition.value = seconds;
+    _chapterIndex.value = chapters == null ? -1 : chapterIndexAt(chapters, seconds);
+  }
+
+  /// 点内嵌章节：跳到这一章的开头播，留在详情页看高亮。
+  Future<void> _playChapter(List<WebDavChapter> chapters, int chapter) async {
+    if (chapter < 0 || chapter >= chapters.length) return;
+    await _play(fromIndex: 0, position: chapters[chapter].startMs / 1000);
+    _syncChapter();
+  }
+
+  /// 长按某一集：这个文件里的内嵌章节（点一章直接跳过去）和音频信息。
+  Future<void> _showFileSheet(WebDavEntry file) async {
+    final index = _audioFiles.indexOf(file);
+    final key = _keyOf(file);
+    final isPlayingFile = WebDavPlayback.nowPlaying()?.filePath == key && _isThisBookLoaded;
+    await showAppSheet<void>(
+      context,
+      isScrollControlled: true,
+      builder: (_) => WebDavFileSheet(
+        config: widget.config,
+        bookPath: widget.bookPath,
+        file: file,
+        allowNetwork: !_offline,
+        chapters: _chapters[key],
+        current: isPlayingFile ? _chapterIndex.value : -1,
+        onLoaded: (chapters) {
+          if (!mounted || chapters == null || chapters.length < 2) return;
+          setState(() => _chapters[key] = chapters);
+          _syncChapter();
+        },
+        onChapter: (chapter) async {
+          if (index < 0 || !mounted) return;
+          await _play(fromIndex: index, position: chapter.startMs / 1000);
+          _syncChapter();
+        },
+      ),
+    );
+  }
+
+  /// 章节目录上面的一行：这份音频文件自己（名字、大小）。点一下看音频信息。
+  Widget _buildEmbeddedFileHeader(BuildContext context, WebDavEntry file) {
+    final size = file.contentLength;
+    return InkWell(
+      key: const ValueKey<String>('detail_embedded_file'),
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => _showFileSheet(file),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+        child: Row(
+          children: [
+            Icon(Icons.graphic_eq_rounded, size: 17, color: AppUi.textSecondary(context)),
+            const SizedBox(width: 7),
+            Expanded(
+              child: Text(
+                WebDavPlayback.displayName(file.name),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AppUi.textSecondary(context)),
+              ),
+            ),
+            if (size != null) ...[
+              const SizedBox(width: 8),
+              Text(AppUi.formatBytes(size), style: TextStyle(fontSize: 12, color: AppUi.textTertiary(context))),
+            ],
+            Icon(Icons.info_outline_rounded, size: 16, color: AppUi.textTertiary(context)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 内嵌章节的一行：序号、章名、时长；正在播的那章高亮，显示章内进度。
+  Widget _buildEmbeddedChapterRow(BuildContext context, List<WebDavChapter> chapters, int index) {
+    final chapter = chapters[index];
+    final primary = Theme.of(context).colorScheme.primary;
+    return ValueListenableBuilder<int>(
+      valueListenable: _chapterIndex,
+      builder: (context, current, _) {
+        final isCurrent = current == index;
+        return InkWell(
+          key: ValueKey<String>('detail_embedded_chapter_$index'),
+          borderRadius: BorderRadius.circular(14),
+          onTap: () => _playChapter(chapters, index),
+          child: Container(
+            padding: const EdgeInsets.fromLTRB(10, 11, 10, 11),
+            decoration: BoxDecoration(
+              color: isCurrent ? AppUi.primaryContainer(context) : Colors.transparent,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 34,
+                  child: Center(
+                    child: isCurrent
+                        // 这本书正在播才是「在播」；只是停在上次听到的位置时给个续播的箭头。
+                        ? ValueListenableBuilder<PlayButtonState>(
+                            valueListenable: _playState,
+                            builder: (context, state, _) => _isThisBookLoaded
+                                ? PlayingIndicator(playing: state == PlayButtonState.playing, color: primary)
+                                : Icon(Icons.play_arrow_rounded, size: 18, color: primary),
+                          )
+                        : Text(
+                            '${index + 1}',
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: AppUi.textTertiary(context)),
+                          ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        webdavChapterLabel(chapter, index),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          height: 1.35,
+                          fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w500,
+                          color: isCurrent ? primary : AppUi.textPrimary(context),
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      if (isCurrent)
+                        _buildChapterProgress(context, chapter, primary)
+                      else
+                        Text(
+                          webdavChapterSubtitle(chapter),
+                          style: TextStyle(fontSize: 12, color: AppUi.textTertiary(context)),
+                        ),
+                    ],
+                  ),
+                ),
+                if (isCurrent) ...[
+                  const SizedBox(width: 8),
+                  Icon(Icons.volume_up_rounded, size: 18, color: primary),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 正在播的这一章：章内「已播 / 总长」和一根细进度条。
+  Widget _buildChapterProgress(BuildContext context, WebDavChapter chapter, Color primary) {
+    return ValueListenableBuilder<double>(
+      valueListenable: _playPosition,
+      builder: (context, seconds, _) {
+        final duration = chapter.durationSeconds;
+        final inChapter = chapter.positionOf(seconds) ?? 0.0;
+        final timed = chapter.endMs > chapter.startMs;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              timed
+                  ? 'webdav.chapter_position'.tr(namedArgs: {
+                      'a': AppUi.formatSeconds(inChapter),
+                      'b': AppUi.formatSeconds(duration),
+                    })
+                  : AppUi.formatSeconds(inChapter),
+              key: const ValueKey<String>('detail_chapter_time'),
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: primary),
+            ),
+            if (timed) ...[
+              const SizedBox(height: 5),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: LinearProgressIndicator(
+                  value: duration > 0 ? (inChapter / duration).clamp(0.0, 1.0) : 0,
+                  minHeight: 3,
+                  color: primary,
+                  backgroundColor: AppUi.seekTrack(context),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  /// 整本各章加起来多长；有一章终点不明就当不知道（0）。
+  static double _totalDurationOf(List<WebDavChapter> chapters) {
+    var total = 0.0;
+    for (final chapter in chapters) {
+      final duration = chapter.durationSeconds;
+      if (duration <= 0) return 0;
+      total += duration;
+    }
+    return total;
+  }
+
+  /// 整本是一份音频、带章节：进度按章报（「听到第 12/120 章」+ 章名）。
+  Widget _buildBookProgressBlock(BuildContext context, WebDavProgress progress, List<WebDavChapter> chapters) {
+    final primary = Theme.of(context).colorScheme.primary;
+    return ValueListenableBuilder<int>(
+      valueListenable: _chapterIndex,
+      builder: (context, current, _) => Padding(
+        padding: const EdgeInsets.only(top: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(3),
+              child: LinearProgressIndicator(
+                value: progress.fraction,
+                minHeight: 6,
+                color: primary,
+                backgroundColor: AppUi.seekTrack(context),
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              current < 0
+                  ? '${'webdav.listening_progress'.tr()} ${AppUi.formatSeconds(progress.positionInFile)}'
+                  : '${'webdav.listening_chapter'.tr(namedArgs: {'n': '${current + 1}', 'total': '${chapters.length}'})}'
+                        ' · ${AppUi.formatSeconds(progress.positionInFile)}',
+              key: const ValueKey<String>('detail_chapter_line'),
+              maxLines: 2,
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: primary),
+            ),
+            if (current >= 0) ...[
+              const SizedBox(height: 2),
+              Text(
+                webdavChapterLabel(chapters[current], current),
+                key: const ValueKey<String>('detail_chapter_name'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12.5, color: AppUi.textSecondary(context)),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -1147,8 +1908,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
               builder: (context, timeText, _) => InkWell(
                 borderRadius: BorderRadius.circular(14),
                 onTap: () => _playEpisode(index),
-                // 长按看这一集的音频信息（采样率/码率/声道/编码，需已缓存）。
-                onLongPress: () => unawaited(_showAudioInfo(file)),
+                // 长按看这一集里面的内嵌章节和音频信息（采样率/码率/声道/编码）。
+                onLongPress: () => _showFileSheet(file),
                 child: Container(
                   padding: const EdgeInsets.fromLTRB(10, 11, 10, 11),
                   decoration: BoxDecoration(
@@ -1163,7 +1924,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                           child: isCurrent
                               ? PlayingIndicator(playing: playing, color: primary)
                               : Text(
-                                  '${index + 1}',
+                                  _rowNumber(index, file),
                                   style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: AppUi.textTertiary(context)),
                                 ),
                         ),
@@ -1186,9 +1947,15 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                             ),
                             if (isCurrent && timeText.isNotEmpty)
                               Text(timeText, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: primary))
-                            else if (size != null)
+                            else if (size != null || _chapters[key] != null)
                               Text(
-                                AppUi.formatBytes(size),
+                                [
+                                  // 这个文件里带章节的，标出几章（长按可以看）。
+                                  if (_chapters[key] case final embedded?)
+                                    'webdav.embedded_count'.tr(namedArgs: {'n': '${embedded.length}'}),
+                                  if (size != null) AppUi.formatBytes(size),
+                                ].join(' · '),
+                                key: ValueKey<String>('detail_file_subtitle_$index'),
                                 style: TextStyle(fontSize: 12, color: AppUi.textTertiary(context)),
                               ),
                           ],
@@ -1206,6 +1973,8 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
     );
   }
 
+  /// 底部续播栏：主操作（继续 / 从头 / 播放中）和「从头」。两个都是描边按钮，
+  /// 和页面其它次级按钮同一套样式。
   Widget _buildBottomBar(BuildContext context) {
     return Container(
       decoration: BoxDecoration(
@@ -1224,11 +1993,12 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
                   valueListenable: _playState,
                   builder: (context, state, _) {
                     final (label, icon) = _mainAction(state, progress);
-                    return AppGradientButton(
+                    return OutlinedButton.icon(
                       key: const ValueKey<String>('detail_bottom_action'),
-                      label: label,
-                      icon: icon,
-                      onTap: state == PlayButtonState.loading ? null : _onMainAction,
+                      style: AppUi.secondaryButton(context),
+                      onPressed: state == PlayButtonState.loading ? null : _onMainAction,
+                      icon: Icon(icon, size: 18),
+                      label: Text(label),
                     );
                   },
                 ),
@@ -1236,6 +2006,7 @@ class _WebDavBookDetailPageState extends State<WebDavBookDetailPage> {
             ),
             const SizedBox(width: 10),
             OutlinedButton(
+              key: const ValueKey<String>('detail_bottom_replay'),
               style: AppUi.secondaryButton(context),
               onPressed: () => _play(fromStart: true),
               child: Text('webdav.replay'.tr()),

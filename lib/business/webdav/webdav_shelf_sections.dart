@@ -236,7 +236,7 @@ class ContinueListeningRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(AppUi.gutter, 20, AppUi.gutter, 0),
+          padding: const EdgeInsets.fromLTRB(AppUi.gutter, 16, AppUi.gutter, 0),
           child: AppSectionTitle('webdav.continue_title'.tr(), trailing: '${entries.length}'),
         ),
         SizedBox(
@@ -279,6 +279,7 @@ class ContinueListeningRow extends StatelessWidget {
                         label: title,
                         radius: 10,
                         progressFraction: fraction > 0 ? fraction : null,
+                        cacheWidth: 360,
                       ),
                     ),
                   ),
@@ -314,7 +315,7 @@ class ContinueListeningRow extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              '${(fraction * 100).round()}%',
+              fraction <= 0 ? 'webdav.continue_play'.tr() : '${(fraction * 100).round()}%',
               style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppUi.primary(context)),
             ),
           ],

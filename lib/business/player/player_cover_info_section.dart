@@ -95,6 +95,7 @@ class _PlayerCoverInfoSectionState extends State<PlayerCoverInfoSection>
             scopeKey: scopeKey,
             radius: 24,
             iconSize: 76,
+            cacheWidth: 900,
           );
 
     return Column(

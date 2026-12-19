@@ -56,7 +56,10 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(channel, null);
     await WebDavCacheManager.resetForTesting();
     WebDavCacheManager.cacheRootOverride = null;
-    if (await temp.exists()) await temp.delete(recursive: true);
+    // Windows 上 Image.file 的解码句柄可能还没释放，删不掉临时目录不影响用例结论。
+    try {
+      if (await temp.exists()) await temp.delete(recursive: true);
+    } catch (_) {}
   });
 
   Future<void> pumpCover(WidgetTester tester, BookCover cover) async {
@@ -101,6 +104,44 @@ void main() {
     if (provider is ResizeImage) provider = provider.imageProvider;
     expect(provider, isA<NetworkImage>());
     expect((provider as NetworkImage).url, 'https://img.example.com/scraped.jpg');
+  });
+
+  testWidgets('自定义封面优先于刮削封面', (tester) async {
+    final cfg = config('a.example.com');
+    final scope = scopeOf(cfg);
+    // 1×1 PNG：真实可解码，Image.file 不会走错误占位。
+    const png = <int>[
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 4, 0, 0, 0,
+      181, 28, 12, 2, 0, 0, 0, 11, 73, 68, 65, 84, 120, 218, 99, 100, 248, 15, 0, 1, 5, 1, 1, 39, 24, 227,
+      102, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    late String savedPath;
+    await tester.runAsync(() async {
+      final source = File('${temp.path}/custom.png')..writeAsBytesSync(png);
+      savedPath = (await WebDavStore.saveCustomCover('/dav/book', source.path))!;
+    });
+
+    await pumpCover(
+      tester,
+      BookCover(
+        bookPath: '/dav/book',
+        config: cfg,
+        scopeKey: scope,
+        metaCoverUrl: 'https://img.example.com/scraped.jpg',
+        label: '书',
+      ),
+    );
+    // 自定义封面要读真实文件：widget 测试的 fake async 里文件 IO 不会自己跑完。
+    for (var i = 0; i < 5; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pump();
+    }
+
+    final image = tester.widget<Image>(find.byType(Image).first);
+    ImageProvider<Object> provider = image.image;
+    if (provider is ResizeImage) provider = provider.imageProvider;
+    expect(provider, isA<FileImage>(), reason: '选了本地封面后，刮削地址不能盖住它');
+    expect((provider as FileImage).file.path, savedPath);
   });
 
   testWidgets('切书立即更新：占位 → 新书的刮削封面', (tester) async {

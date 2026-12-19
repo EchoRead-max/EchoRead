@@ -110,13 +110,22 @@ void main() {
     await playTwoEpisodeBook();
     fake.failPause = true;
     SleepTimerProxy.startTimer(const Duration(milliseconds: 50));
-    // 定时器 1 秒后触发第一次 fire（此时暂停必失败）。
-    await settle(1500);
+    // 等到点的那次 fire 完成（平台层必抛）：最多等 2 秒，负载再大也够。
+    for (var i = 0; i < 40 && WebDavSleepTimer.fires < 1; i++) {
+      await settle(100);
+    }
+    expect(WebDavSleepTimer.fires, 1, reason: '到点触发了一次 fire');
+    // 第一次 fire 失败：不写停止记录、保持武装。断言紧跟着 fire 完成，离
+    // 第一次重试（fire 后 1 秒）还有近 1 秒余量，不受负载影响。
     expect(WebDavStore.loadSleepStop(), isNull, reason: '暂停失败不得写停止记录');
     expect(WebDavSleepTimer.isActive, isTrue, reason: '失败后保持武装等重试');
+    // （第一次重试会因底层「已停住」短路成功——那是既定契约，属于下面那一半。）
 
     fake.failPause = false;
-    await settle(4000);
+    // 轮询等到重试成功：最多再等 6 秒。
+    for (var i = 0; i < 60 && WebDavSleepTimer.isActive; i++) {
+      await settle(100);
+    }
     // 注意：失败的那次 pause 已让 just_audio 进入「已暂停」态，重试时
     // player.pause() 会短路不再调用平台层——所以不能断言 pauseCalls>0，
     // 要断言的是真实契约：重试后补写记录并解除定时。
@@ -129,7 +138,7 @@ void main() {
   test('停止记录带 scope：两台服务器同路径的书各记各的', () async {
     await playTwoEpisodeBook();
     SleepTimerProxy.startTimer(const Duration(milliseconds: 50));
-    // 定时器 1 秒后才触发第一次 fire：等待必须超过 1 秒。
+    // 到点一次性定时器准点触发（50ms 后）。
     await settle(1500);
     final stop = WebDavStore.loadSleepStop();
     expect(stop, isNotNull);

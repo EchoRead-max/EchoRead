@@ -10,6 +10,7 @@ import 'package:echoread/business/utils/log_utils.dart';
 import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_chapters.dart';
 import 'package:echoread/business/webdav/webdav_metadata.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
@@ -548,6 +549,7 @@ class BookCover extends StatefulWidget {
     this.scopeKey = '',
     this.radius = AppUi.radiusSmall,
     this.iconSize = 32,
+    this.cacheWidth = 480,
     this.progressFraction,
   });
 
@@ -560,6 +562,9 @@ class BookCover extends StatefulWidget {
   final String scopeKey;
   final double radius;
   final double iconSize;
+
+  /// 解码宽度：按显示尺寸给（dp × 2.5–3）。列表缩略图不要按大图解码。
+  final int cacheWidth;
 
   /// 整本收听比例 0~1 的进度角标：null 或 <=0 不显示；>=1 显示「完」完成态；
   /// 否则右下角显示整型百分比。风格与现有离线角标一致，未听的书不传即可。
@@ -606,6 +611,9 @@ class _BookCoverState extends State<BookCover> {
 
   File? _file;
 
+  /// 当前 [_file] 是不是用户亲手选的封面：自定义封面优先级最高，必须压过刮削图。
+  bool _custom = false;
+
   /// 上次加载时用户自定义封面的版本号：变了（刚选了新封面）就强制重载。
   int _customRev = -1;
   bool _started = false;
@@ -633,6 +641,7 @@ class _BookCoverState extends State<BookCover> {
     final scopeChanged = oldWidget.scopeKey != widget.scopeKey || oldWidget.config?.baseUrl != widget.config?.baseUrl;
     if (oldWidget.bookPath != widget.bookPath || scopeChanged || customRev != _customRev) {
       _file = null;
+      _custom = false;
       _started = false;
       // 旧书/旧书库还在飞的加载结果直接作废。
       _generation++;
@@ -652,10 +661,16 @@ class _BookCoverState extends State<BookCover> {
 
   Future<void> _loadLocal(int generation) async {
     // 用户亲手选的封面优先级最高（自定义封面是用户数据，不依赖服务器和刮削）。
-    final customPath = await WebDavStore.loadCustomCover(widget.bookPath, scopeKey: _scopeKey);
+    // 版本号为 0 表示没设过：不用去碰 Documents 目录（测试环境也没有平台通道）。
+    final customPath = _customRev > 0
+        ? await WebDavStore.loadCustomCover(widget.bookPath, scopeKey: _scopeKey)
+        : null;
     if (!_isCurrent(generation)) return;
     if (customPath != null) {
-      setState(() => _file = File(customPath));
+      setState(() {
+        _file = File(customPath);
+        _custom = true;
+      });
       return;
     }
     final saved = WebDavStore.loadCoverHref(widget.bookPath, scopeKey: _scopeKey);
@@ -676,9 +691,14 @@ class _BookCoverState extends State<BookCover> {
     final file = await WebDavCacheManager.cachedCoverFile(href, scopeKey: _scopeKey);
     if (!_isCurrent(generation)) return;
     if (file != null) {
-      setState(() => _file = file);
+      setState(() {
+        _file = file;
+        _custom = false;
+      });
       return;
     }
+    // 内嵌封面不是 WebDAV 上的文件：本地那份没了也不去服务器取（取回来的是音频）。
+    if (href.startsWith(WebDavChapters.embeddedCoverPrefix)) return;
     final coverKey = _coverKey;
     final config = widget.config;
     _CoverQueue.run(() async {
@@ -689,7 +709,10 @@ class _BookCoverState extends State<BookCover> {
         _failed.add(coverKey);
         return;
       }
-      setState(() => _file = saved);
+      setState(() {
+        _file = saved;
+        _custom = false;
+      });
     });
   }
 
@@ -737,7 +760,8 @@ class _BookCoverState extends State<BookCover> {
     final borderRadius = BorderRadius.circular(widget.radius);
     final scraped = widget.metaCoverUrl.trim();
     final davCover = ClipRRect(borderRadius: borderRadius, child: _davCover());
-    final cover = scraped.isEmpty
+    // 用户自定义封面最高优先级：即使这本书刮削过封面，选了本地图也要显示本地图。
+    final cover = scraped.isEmpty || _custom
         ? davCover
         : ClipRRect(
             borderRadius: borderRadius,
@@ -745,8 +769,8 @@ class _BookCoverState extends State<BookCover> {
               scraped,
               // 豆瓣这类图床有防盗链，要带 Referer。
               headers: WebDavMetadata.coverHeaders(scraped),
-              // 书架封面按显示尺寸解码，别把大图整张读进内存。
-              cacheWidth: 480,
+              // 按调用方的显示尺寸解码，别把大图整张读进内存。
+              cacheWidth: widget.cacheWidth,
               fit: BoxFit.cover,
               errorBuilder: (_, _, _) => davCover,
             ),
@@ -787,8 +811,8 @@ class _BookCoverState extends State<BookCover> {
     return Image.file(
       file,
       fit: BoxFit.cover,
-      // 书架一屏几十张图，按显示尺寸解码，别把 3000px 的扫描图整张读进内存。
-      cacheWidth: 480,
+      // 按调用方的显示尺寸解码，别把 3000px 的扫描图整张读进内存。
+      cacheWidth: widget.cacheWidth,
       errorBuilder: (_, _, _) => CoverPlaceholder(label: widget.label, iconSize: widget.iconSize),
     );
   }
@@ -1066,8 +1090,9 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
     final item = _item;
     if (item == null) return const SizedBox.shrink();
     final scheme = Theme.of(context).colorScheme;
-    final coverUrl = item.artUri?.toString() ?? '';
-    final album = item.album?.trim() ?? '';
+    final coverUri = item.artUri;
+    final privacy = item.extras?['webdavPrivacy'] == true;
+    final album = privacy ? 'webdav.now_playing'.tr() : (item.album?.trim() ?? '');
     final playing = player.playing && player.processingState != ProcessingState.completed;
     final radius = BorderRadius.circular(20);
 
@@ -1094,15 +1119,22 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
               child: SizedBox(
                 width: 44,
                 height: 44,
-                child: coverUrl.isEmpty
+                child: coverUri == null
                     ? const CoverPlaceholder(iconSize: 20)
-                    : Image.network(
-                        coverUrl,
-                        headers: item.artHeaders,
-                        cacheWidth: 176,
-                        fit: BoxFit.cover,
-                        errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
-                      ),
+                    : coverUri.scheme == 'file'
+                        ? Image.file(
+                            File.fromUri(coverUri),
+                            cacheWidth: 176,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
+                          )
+                        : Image.network(
+                            coverUri.toString(),
+                            headers: item.artHeaders,
+                            cacheWidth: 176,
+                            fit: BoxFit.cover,
+                            errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
+                          ),
               ),
             ),
             const SizedBox(width: 10),
@@ -1137,18 +1169,21 @@ class _WebDavMiniPlayerState extends State<WebDavMiniPlayer> {
               icon: Icon(Icons.skip_next_rounded, color: AppUi.textPrimary(context)),
             ),
             const SizedBox(width: 2),
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: _togglePlay,
-              child: SizedBox(
-                width: 44,
-                height: 44,
-                child: Center(
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
-                    child: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: Colors.white, size: 24),
+            Tooltip(
+              message: playing ? 'player.pause'.tr() : 'player.play'.tr(),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _togglePlay,
+                child: SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: Center(
+                    child: Container(
+                      width: 40,
+                      height: 40,
+                      decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
+                      child: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, color: Colors.white, size: 24),
+                    ),
                   ),
                 ),
               ),

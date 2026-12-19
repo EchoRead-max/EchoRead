@@ -13,7 +13,7 @@ class WebDavHomeGate extends StatelessWidget {
     // 配置的保存/断开都会 bump revision，这里跟着换首屏。
     return ValueListenableBuilder<int>(
       valueListenable: WebDavStore.revision,
-      builder: (context, _, __) {
+      builder: (context, _, _) {
         final config = WebDavStore.loadConfig();
         if (config != null) {
           // 密码/账号/地址任一变化都重建主壳：Tab 页里缓存了 config，

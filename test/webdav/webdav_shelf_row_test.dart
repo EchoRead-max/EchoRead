@@ -52,9 +52,9 @@ void main() {
     );
   });
 
-  Future<void> pumpLibrary(WidgetTester tester) async {
+  Future<void> pumpLibrary(WidgetTester tester, {double width = 800}) async {
     // 默认 800x600 放不下两行 3:4 书格（第二行在缓存区外不会被构树）；调高测试窗口。
-    tester.view.physicalSize = const Size(800, 1400);
+    tester.view.physicalSize = Size(width, 1400);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -98,11 +98,11 @@ void main() {
     expect(authorLine, findsOneWidget);
     expect(tester.widget<Text>(authorLine).style?.fontSize, 12);
 
-    // 未收听状态行 12pt 珊瑚色。
+    // 未收听状态行 12pt 次级色（默认状态不再抢珊瑚色焦点）。
     final status = find.text('webdav.not_listened').first;
     final statusText = tester.widget<Text>(status);
     expect(statusText.style?.fontSize, 12);
-    expect(statusText.style?.color, Theme.of(tester.element(status)).colorScheme.primary);
+    expect(statusText.style?.color, AppUi.textSecondary(tester.element(status)));
   });
 
   testWidgets('书格没有播放按钮；点书格进入详情', (tester) async {
@@ -110,6 +110,7 @@ void main() {
 
     expect(find.byKey(const ValueKey<String>('book_play_测试书')), findsNothing);
     expect(find.byIcon(Icons.play_arrow_rounded), findsNothing, reason: '书格不应再有播放按钮');
+    expect(find.byIcon(Icons.more_horiz_rounded), findsWidgets, reason: '书格要有可见的更多入口');
 
     await tester.tap(find.byType(BookCover).first);
     await tester.pump();
@@ -128,6 +129,27 @@ void main() {
     expect(find.text('webdav.open_detail'), findsOneWidget);
   });
 
+  testWidgets('书格右下角「更多」也能打开同一面板', (tester) async {
+    await pumpLibrary(tester);
+
+    await tester.tap(find.byIcon(Icons.more_horiz_rounded).first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.byType(AppSheetHeader), findsOneWidget);
+    expect(find.text('webdav.open_detail'), findsOneWidget);
+  });
+
+  testWidgets('筛选栏：搜索入口和筛选按钮都在，点搜索进入搜索态', (tester) async {
+    await pumpLibrary(tester);
+
+    expect(find.text('webdav.search_hint'), findsOneWidget);
+    expect(find.byIcon(Icons.tune_rounded), findsOneWidget);
+    await tester.tap(find.text('webdav.search_hint'));
+    await tester.pump();
+    expect(find.byType(TextField), findsOneWidget, reason: '点搜索栏应进入 AppBar 搜索态');
+  });
+
   testWidgets('1.3 倍系统字号：书格不溢出、书名/状态仍可见', (tester) async {
     tester.platformDispatcher.textScaleFactorTestValue = 1.3;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
@@ -138,5 +160,19 @@ void main() {
     expect(gridTitle('测试书'), findsOneWidget);
     expect(gridTitle('测试书四'), findsOneWidget, reason: '第二行书格仍要完整显示');
     expect(find.byKey(const ValueKey<String>('book_play_测试书')), findsNothing);
+  });
+
+  testWidgets('平板宽度：4 列书格，前 4 本同一行', (tester) async {
+    await pumpLibrary(tester, width: 1024);
+
+    final covers = find.byType(BookCover);
+    final first = tester.getRect(covers.at(0));
+    final second = tester.getRect(covers.at(1));
+    final third = tester.getRect(covers.at(2));
+    final fourth = tester.getRect(covers.at(3));
+    expect(first.top, closeTo(second.top, 0.5));
+    expect(second.top, closeTo(third.top, 0.5));
+    expect(third.top, closeTo(fourth.top, 0.5), reason: '1024 宽应排 4 列');
+    expect(fourth.left, greaterThan(third.left));
   });
 }

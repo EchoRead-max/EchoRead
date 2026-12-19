@@ -282,5 +282,53 @@ void main() {
       // 一侧没有强验证器：无法证明，但也不能据此判为变化。
       expect(strong.difference(const AudioSourceVersion()), isNull);
     });
+
+    test('验证器降级/缺失是 UNKNOWN，不是 VALID，也不误判为变化', () {
+      const locked = AudioSourceVersion(
+        etag: '"v1"',
+        total: 100,
+        contentType: 'audio/mpeg',
+        validatorType: AudioValidatorType.strongEtag,
+      );
+      final noValidator = const AudioSourceVersion(total: 100, contentType: 'audio/mpeg');
+      expect(locked.compare(noValidator).state, AudioVersionState.unknown);
+      expect(locked.difference(noValidator), isNull);
+
+      const weak = AudioSourceVersion(
+        etag: 'W/"v1"',
+        total: 100,
+        contentType: 'audio/mpeg',
+        validatorType: AudioValidatorType.weak,
+      );
+      expect(locked.compare(weak).state, AudioVersionState.unknown, reason: '弱 ETag 不是强一致');
+      expect(locked.difference(weak), isNull);
+
+      const differentLm = AudioSourceVersion(
+        lastModified: 'Tue, 02 Jan 2026 00:00:00 GMT',
+        total: 100,
+        contentType: 'audio/mpeg',
+        validatorType: AudioValidatorType.strongLastModified,
+      );
+      expect(locked.compare(differentLm).state, AudioVersionState.unknown,
+          reason: '锁定强 ETag 后只拿到 Last-Modified：无法证明，也不能据此判变化');
+
+      const lmLocked = AudioSourceVersion(
+        lastModified: 'Mon, 01 Jan 2026 00:00:00 GMT',
+        total: 100,
+        contentType: 'audio/mpeg',
+        validatorType: AudioValidatorType.strongLastModified,
+      );
+      expect(lmLocked.compare(differentLm).state, AudioVersionState.changed);
+      expect(locked.compare(const AudioSourceVersion(total: 99, contentType: 'audio/mpeg')).state,
+          AudioVersionState.changed, reason: '总长变化必须拒绝');
+    });
+
+    test('服务器忽略 If-Range 仍回 206 且 ETag 已变：判为变化而不是继续拼接', () {
+      const locked = AudioSourceVersion(etag: '"v1"', total: 100, validatorType: AudioValidatorType.strongEtag);
+      const changed = AudioSourceVersion(etag: '"v2"', total: 100, validatorType: AudioValidatorType.strongEtag);
+      final comparison = locked.compare(changed);
+      expect(comparison.state, AudioVersionState.changed);
+      expect(comparison.detail, 'etag');
+    });
   });
 }

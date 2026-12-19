@@ -1,5 +1,15 @@
 # 任务分工（2026-12-18，boss 令：双代理并行加速）
 
+> **2026-12-19 新增（第二代理 ZCode）**：另一批并行改动见
+> [`spec/metadata-ximalaya-source/TASK-SPLIT.md`](../metadata-ximalaya-source/TASK-SPLIT.md)
+> ——豆瓣书名放宽重搜 + 喜马拉雅同名专辑兜底 + 详情页去头图按钮 / 底栏同款描边，共 12 个文件。
+> **第二批（同日）**：音频内嵌章节目录 / 内嵌封面 / 睡眠定时按章停，见
+> [`spec/embedded-chapters/TASK-SPLIT.md`](../embedded-chapters/TASK-SPLIT.md)，
+> 同样只在工作区。
+> **boss 令：这两批都先不要提交、不要推送、不要触发 CI**；提交自检修复时不要 `git add -A`
+> 把它们带进去，也不要回退。当前工作区 15 个失败用例是主代理在途改动
+> （`WebDavPlayback.play` 走到 `getApplicationDocumentsDirectory`）造成的，与那批无关。
+
 ## 分工表
 
 | 任务 | 负责 | 状态 |

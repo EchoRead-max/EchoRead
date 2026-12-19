@@ -1,5 +1,10 @@
 # Feature Specification: 全应用 UI 参考 ssts 风格改造（深色珊瑚）
 
+> **SUPERSEDED（2026-12-19）**：本规范的「书架纵向书行」设计已被
+> `spec/playback-integrity-shelf-grid/spec.md` 的「书架 3 列网格」取代。
+> 当前源码与 README 均采用三列网格；除历史记录外，不要再按本文件把书架改回纵向书行。
+> 其余全局视觉规范（深色珊瑚、五 Tab、迷你播放条）仍有效。
+
 **Created**: 2026-12-18  
 **Status**: Draft  
 **Input**: 用户要求把 EchoRead 的界面格式改为参考项目 `whykang/ssts--Android`（随身听书）的 UI 风格；并确认：全应用统一改造、保留现有五 Tab 功能、风格对齐而非像素级复刻、默认深色 + 珊瑚主题 + 五 Tab 主壳全部保留。

@@ -5,12 +5,13 @@ import 'package:echoread/business/webdav/webdav_douban.dart';
 import 'package:echoread/business/webdav/webdav_metadata.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:echoread/business/webdav/webdav_ui.dart';
+import 'package:echoread/business/webdav/webdav_ximalaya.dart';
 import 'package:easy_localization/easy_localization.dart';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
-/// 「匹配元数据」面板：按书名去豆瓣读书搜封面/作者/简介，也可以直接用文件夹名里
-/// 认出来的信息，或者手动填书名和作者。
+/// 「匹配元数据」面板：按书名搜封面 / 作者 / 简介——豆瓣给的是纸质书，喜马拉雅
+/// 给的是有声书专辑；也可以直接用文件夹名里认出来的信息，或者手动填书名和作者。
 class WebDavMatchSheet extends StatefulWidget {
   const WebDavMatchSheet({
     super.key,
@@ -20,6 +21,9 @@ class WebDavMatchSheet extends StatefulWidget {
     required this.onSaved,
     required this.onCleared,
     this.onCoverChanged,
+    this.bookSearch,
+    this.albumSearch,
+    this.introSearch,
   });
 
   final String bookPath;
@@ -28,12 +32,18 @@ class WebDavMatchSheet extends StatefulWidget {
   /// 之前匹配/保存过：面板里给「清除」入口，也不再显示文件夹名识别的那张卡。
   final bool hasSaved;
 
-  /// 第二个参数是豆瓣的条目号：有就表示还要另外去取简介。
+  /// 第二个参数是豆瓣的条目号：有就表示还要另外去取简介（喜马拉雅专辑的简介
+  /// 已经在面板里取全了，传 null）。
   final void Function(WebDavMeta meta, String? subjectId) onSaved;
   final VoidCallback onCleared;
 
   /// 用户选了自定义封面后回调（父页面刷新封面显示）。
   final VoidCallback? onCoverChanged;
+
+  /// 测试用：换掉联网搜索（面板一打开就会搜）。不传走豆瓣 / 喜马拉雅。
+  final Future<List<DoubanBook>> Function(String keyword)? bookSearch;
+  final Future<List<XimalayaAlbum>> Function(String keyword)? albumSearch;
+  final Future<String> Function(String albumId)? introSearch;
 
   @override
   State<WebDavMatchSheet> createState() => _WebDavMatchSheetState();
@@ -50,6 +60,12 @@ class _WebDavMatchSheetState extends State<WebDavMatchSheet> {
   bool _failed = false;
   bool _pickingCover = false;
   List<DoubanBook> _results = const [];
+
+  /// 喜马拉雅的专辑，排在豆瓣结果后面。
+  List<XimalayaAlbum> _albums = const [];
+
+  /// 正在取简介的专辑（点了它的那一行）：同时只取一个。
+  String? _pickingAlbum;
   int _searchId = 0;
 
   /// 从相册选一张图当这本书的封面（存在本机 Documents，优先级高于联网刮削）。
@@ -96,21 +112,31 @@ class _WebDavMatchSheetState extends State<WebDavMatchSheet> {
       _searching = true;
       _failed = false;
     });
+    // 豆瓣和喜马拉雅同时搜：一边失败不影响另一边的结果，两边都失败才算失败。
+    final books = WebDavMetadata.search(keyword, lookup: widget.bookSearch);
+    final albums = WebDavMetadata.searchAlbums(keyword, lookup: widget.albumSearch);
+    var failed = 0;
+    List<DoubanBook> foundBooks = const [];
+    List<XimalayaAlbum> foundAlbums = const [];
     try {
-      final results = await WebDavMetadata.search(keyword);
-      if (!mounted || id != _searchId) return;
-      setState(() {
-        _searching = false;
-        _results = results;
-      });
+      foundBooks = await books;
     } catch (_) {
-      if (!mounted || id != _searchId) return;
-      setState(() {
-        _searching = false;
-        _failed = true;
-        _results = const [];
-      });
+      failed++;
     }
+    try {
+      foundAlbums = await albums;
+    } catch (_) {
+      failed++;
+    }
+    if (!mounted || id != _searchId) return;
+    setState(() {
+      _searching = false;
+      // 只有一个源失败、另一个源明确为空时，不能报「没搜到」——失败那个源里可能
+      // 正好有这本书，应该让用户看到失败并重试。只有两边都失败才是彻底失败。
+      _failed = failed > 0 && foundBooks.isEmpty && foundAlbums.isEmpty;
+      _results = foundBooks;
+      _albums = foundAlbums;
+    });
   }
 
   void _save(WebDavMeta meta, String? subjectId) {
@@ -259,14 +285,28 @@ class _WebDavMatchSheetState extends State<WebDavMatchSheet> {
     if (_failed) {
       return _message(context, 'webdav.match_failed'.tr(), icon: Icons.cloud_off_outlined);
     }
-    if (_results.isEmpty) {
+    if (_results.isEmpty && _albums.isEmpty) {
       return _message(context, 'webdav.match_empty'.tr(), icon: Icons.search_off_rounded);
     }
+    // 豆瓣的排前面，喜马拉雅专辑跟在一行小标题后面。
+    final headerCount = _albums.isEmpty ? 0 : 1;
     return ListView.builder(
       shrinkWrap: true,
       padding: const EdgeInsets.only(top: 4, bottom: 8),
-      itemCount: _results.length,
-      itemBuilder: (context, index) => _buildCandidateRow(context, _results[index]),
+      itemCount: _results.length + headerCount + _albums.length,
+      itemBuilder: (context, index) {
+        if (index < _results.length) return _buildCandidateRow(context, _results[index]);
+        if (headerCount == 1 && index == _results.length) {
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 2),
+            child: Text(
+              'webdav.match_albums'.tr(),
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: AppUi.textSecondary(context)),
+            ),
+          );
+        }
+        return _buildAlbumRow(context, _albums[index - _results.length - headerCount]);
+      },
     );
   }
 
@@ -330,6 +370,78 @@ class _WebDavMatchSheetState extends State<WebDavMatchSheet> {
         final typed = _author.text.trim();
         _save(typed.isEmpty ? meta : meta.copyWith(author: typed), book.subjectId);
       },
+    );
+  }
+
+  /// 挑了一个专辑：先把完整简介取回来再保存（行尾转个圈；取不到就用搜索结果里那段）。
+  Future<void> _pickAlbum(XimalayaAlbum album) async {
+    if (_pickingAlbum != null) return;
+    setState(() => _pickingAlbum = album.albumId);
+    try {
+      final meta = await WebDavMetadata.fromXimalaya(
+        album,
+        fallback: _current,
+        withNarrator: true,
+        fetchIntro: widget.introSearch,
+      );
+      if (!mounted) return;
+      // 专辑标题带着一堆宣传词，不当书名：用输入框里的；作者以手填的为准。
+      final typedTitle = _keyword.text.trim();
+      final typedAuthor = _author.text.trim();
+      _save(
+        meta.copyWith(
+          title: typedTitle.isEmpty ? _current.title : typedTitle,
+          author: typedAuthor.isEmpty ? meta.author : typedAuthor,
+        ),
+        null,
+      );
+    } finally {
+      if (mounted) setState(() => _pickingAlbum = null);
+    }
+  }
+
+  Widget _buildAlbumRow(BuildContext context, XimalayaAlbum album) {
+    final cover = album.coverUrl;
+    final picking = _pickingAlbum == album.albumId;
+    return ListTile(
+      key: ValueKey<String>('match_album_${album.albumId}'),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 20),
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: SizedBox(
+          width: 48,
+          height: 64,
+          child: cover.isEmpty
+              ? const CoverPlaceholder(iconSize: 20)
+              : Image.network(
+                  cover,
+                  headers: WebDavMetadata.coverHeaders(cover),
+                  cacheWidth: 192,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => const CoverPlaceholder(iconSize: 20),
+                ),
+        ),
+      ),
+      title: Text(
+        album.title,
+        maxLines: 2,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: AppUi.textPrimary(context)),
+      ),
+      subtitle: Text(
+        [
+          if (album.anchor.isNotEmpty) 'webdav.album_anchor'.tr(namedArgs: {'name': album.anchor}),
+          if (album.tracks > 0) 'webdav.album_tracks'.tr(namedArgs: {'n': '${album.tracks}'}),
+          album.finished ? 'webdav.album_finished'.tr() : 'webdav.album_ongoing'.tr(),
+        ].join(' · '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(fontSize: 12, color: AppUi.textSecondary(context)),
+      ),
+      trailing: picking
+          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+          : Icon(Icons.chevron_right_rounded, color: AppUi.textTertiary(context)),
+      onTap: picking ? null : () => unawaited(_pickAlbum(album)),
     );
   }
 }

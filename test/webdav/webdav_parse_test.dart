@@ -156,4 +156,11 @@ void main() {
         '</D:response></D:multistatus>';
     expect(WebDavApi.parseMultiStatus(body, requestPath: '/'), isEmpty);
   });
+
+  test('服务器返回坏 XML：抛可展示的解析错误，不让调用方拿到半份目录', () {
+    expect(
+      () => WebDavApi.parseMultiStatus('<html>not a dav response', requestPath: '/'),
+      throwsA(isA<WebDavException>()),
+    );
+  });
 }

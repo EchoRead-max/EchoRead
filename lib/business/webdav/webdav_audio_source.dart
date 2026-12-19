@@ -50,6 +50,19 @@ class WebDavSourceException implements Exception {
 /// 首次响应锁定的验证器类型。弱 ETag 不作为强验证器（不能用于 If-Range）。
 enum AudioValidatorType { strongEtag, strongLastModified, weak, none }
 
+/// 后续窗口与锁定版本的关系。UNKNOWN 明确表示「无法证明同一版本」，
+/// 绝不能被当成 VALID；是否继续由播放器的弱一致策略决定。
+enum AudioVersionState { valid, unknown, changed }
+
+class AudioVersionComparison {
+  const AudioVersionComparison(this.state, {this.detail = ''});
+
+  final AudioVersionState state;
+  final String detail;
+
+  bool get changed => state == AudioVersionState.changed;
+}
+
 /// 一个音频源锁定的版本信息：后续窗口必须与它一致，否则不得拼接。
 class AudioSourceVersion {
   const AudioSourceVersion({
@@ -94,22 +107,37 @@ class AudioSourceVersion {
         AudioValidatorType.weak || AudioValidatorType.none => null,
       };
 
-  /// 后续响应和锁定版本的差异；null 表示一致或无法证明（按同进程弱一致继续）。
-  String? difference(AudioSourceVersion next) {
-    if (total != null && next.total != null && total != next.total) return 'total';
+  /// 后续响应和锁定版本的差异状态。
+  ///
+  /// VALID 只给「能被强验证器证明一致」的组合；强 ETag/Last-Modified 一侧缺失
+  /// 或降级为弱 ETag 时统一是 UNKNOWN——继续播放是兼容策略，不代表版本已证明。
+  AudioVersionComparison compare(AudioSourceVersion next) {
+    if (total != null && next.total != null && total != next.total) {
+      return const AudioVersionComparison(AudioVersionState.changed, detail: 'total');
+    }
     if (contentType.isNotEmpty && next.contentType.isNotEmpty && contentType != next.contentType) {
-      return 'content-type';
+      return const AudioVersionComparison(AudioVersionState.changed, detail: 'content-type');
     }
     if (validatorType == AudioValidatorType.strongEtag && next.validatorType == AudioValidatorType.strongEtag) {
-      return etag == next.etag ? null : 'etag';
+      return etag == next.etag
+          ? const AudioVersionComparison(AudioVersionState.valid)
+          : const AudioVersionComparison(AudioVersionState.changed, detail: 'etag');
     }
     if (validatorType == AudioValidatorType.strongLastModified &&
         next.validatorType == AudioValidatorType.strongLastModified) {
-      return lastModified == next.lastModified ? null : 'last-modified';
+      return lastModified == next.lastModified
+          ? const AudioVersionComparison(AudioVersionState.valid)
+          : const AudioVersionComparison(AudioVersionState.changed, detail: 'last-modified');
     }
     // 一侧有强验证器、另一侧没有（或只有弱 ETag）：无法证明同一版本，
     // 不声称强一致，但也不能据此判定变化。
-    return null;
+    return const AudioVersionComparison(AudioVersionState.unknown, detail: 'validator-downgrade');
+  }
+
+  /// 兼容入口：仅 CHANGED 返回差异原因；VALID/UNKNOWN 都返回 null。
+  String? difference(AudioSourceVersion next) {
+    final result = compare(next);
+    return result.changed ? result.detail : null;
   }
 }
 
@@ -185,8 +213,8 @@ class WebDavStreamAudioSource extends StreamAudioSource {
   WebDavStreamAudioSource({
     required this.config,
     required this.entry,
-    dynamic tag,
-  }) : super(tag: tag);
+    super.tag,
+  });
 
   final WebDavConfig config;
   final WebDavEntry entry;
@@ -371,11 +399,11 @@ class WebDavStreamAudioSource extends StreamAudioSource {
       _version = next;
       return;
     }
-    final difference = locked.difference(next);
-    if (difference != null) {
+    final comparison = locked.compare(next);
+    if (comparison.changed) {
       throw WebDavSourceException(
         WebDavSourceExceptionType.versionChanged,
-        detail: difference,
+        detail: comparison.detail,
       );
     }
   }

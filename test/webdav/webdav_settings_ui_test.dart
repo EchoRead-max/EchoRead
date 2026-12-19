@@ -24,14 +24,14 @@ void main() {
     );
   }
 
-  testWidgets('设置根页：超大标题、三个分组卡片、7 个珊瑚图标块入口、嵌入无返回箭头', (tester) async {
+  testWidgets('设置根页：超大标题、三个分组卡片、8 个珊瑚图标块入口、嵌入无返回箭头', (tester) async {
     await tester.pumpWidget(wrap(const WebDavSettingsPage(embedded: true)));
     await tester.pump();
 
     expect(find.text('webdav.settings_title'), findsOneWidget);
-    expect(find.byType(AppNavRow), findsNWidgets(7));
+    expect(find.byType(AppNavRow), findsNWidgets(8));
     expect(find.byType(AppCard), findsNWidgets(3));
-    expect(find.byType(AppIconBox), findsNWidgets(7));
+    expect(find.byType(AppIconBox), findsNWidgets(8));
 
     final iconBox = tester.getSize(find.byType(AppIconBox).first);
     expect(iconBox.width, 44);
@@ -44,7 +44,7 @@ void main() {
     // 入口顺序保持：服务器连接在最前、重复检查在最后。
     final titles = tester.widgetList<AppNavRow>(find.byType(AppNavRow)).map((row) => row.title).toList();
     expect(titles.first, 'webdav.server_page_title');
-    expect(titles.last, 'webdav.duplicates_check');
+    expect(titles.last, 'webdav.backup_title');
   });
 
   testWidgets('外观子页：主题色/深色/语言三行, 深色开关使用珊瑚轨道', (tester) async {
@@ -62,12 +62,12 @@ void main() {
     );
   });
 
-  testWidgets('网络子页：状态卡 + 三个开关，开关为珊瑚轨道', (tester) async {
+  testWidgets('网络子页：状态卡 + 五个开关，开关为珊瑚轨道', (tester) async {
     await tester.pumpWidget(wrap(const WebDavSettingsNetworkPage()));
     await tester.pump();
 
-    expect(find.byType(AppSwitchRow), findsNWidgets(3));
-    expect(find.byType(Switch), findsNWidgets(3));
+    expect(find.byType(AppSwitchRow), findsNWidgets(5));
+    expect(find.byType(Switch), findsNWidgets(5));
     final scheme = Theme.of(tester.element(find.byType(Switch).first)).colorScheme;
     final track = Theme.of(tester.element(find.byType(Switch).first))
         .switchTheme

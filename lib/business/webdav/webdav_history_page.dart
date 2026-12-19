@@ -214,6 +214,7 @@ class _HistoryRow extends StatelessWidget {
                       label: meta.title,
                       radius: AppUi.rowCoverRadius,
                       iconSize: 18,
+                      cacheWidth: 150,
                     ),
                   ),
                 ),

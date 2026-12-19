@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:echoread/business/utils/sp_utils.dart';
 import 'package:echoread/business/webdav/webdav_api.dart';
@@ -185,11 +184,14 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 400)));
       await tester.pump();
 
-      final header = find.byKey(const ValueKey<String>('detail_header_action'));
-      expect(header, findsOneWidget);
-      final button = tester.widget<AppGradientButton>(header);
-      expect(button.label, isNot('webdav.now_playing'),
-          reason: 'B 的详情页不能认为 A 的同路径队列是当前队列');
+      // 主操作只在底部续播栏（头图不放播放按钮）。
+      final action = find.byKey(const ValueKey<String>('detail_bottom_action'));
+      expect(action, findsOneWidget);
+      expect(
+        find.descendant(of: action, matching: find.text('webdav.now_playing')),
+        findsNothing,
+        reason: 'B 的详情页不能认为 A 的同路径队列是当前队列',
+      );
       expect(find.byType(PlayingIndicator), findsNothing);
       expect(find.text('01'), findsOneWidget, reason: 'B 的章节列表正常加载');
     });

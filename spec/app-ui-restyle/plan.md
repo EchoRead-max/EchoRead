@@ -1,4 +1,9 @@
-# Implementation Plan: 全应用 UI 参考 ssts 风格改造（深色珊瑚）
+# Implementation Plan: 全应用 UI 参考 ssts 风格改造
+
+> **SUPERSEDED（2026-12-19）**：书架纵向书行部分已由
+> `spec/playback-integrity-shelf-grid/`（书架 3 列网格 + 移除书格播放键）取代。
+> 本文件仅作历史记录；其余全局视觉规范继续有效。
+（深色珊瑚）
 
 **Input**: Feature specification from `spec/app-ui-restyle/spec.md`
 

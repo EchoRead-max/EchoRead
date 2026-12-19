@@ -1,3 +1,4 @@
+import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/utils/sp_utils.dart';
 
 /// WebDAV 听书的行为开关。默认值就是推荐值，没设置过时读默认。
@@ -84,6 +85,46 @@ class WebDavPrefs {
   static bool get privacyMode => _flag(_keyPrivacyMode, false);
 
   static void setPrivacyMode(bool value) => SPUtils.prefs?.setBool(_keyPrivacyMode, value);
+
+  // ------------------------------------------------------------ 更新提醒
+
+  static const String _keyChangeMonitor = 'webdav_change_monitor';
+
+  /// 服务器上的书有更新（添了新的一集、换了文件、书架新来了书）时提醒。
+  /// 只查在听的书和书架，每个目录先问标识、没变就不列。默认开。
+  static bool get changeMonitor => _flag(_keyChangeMonitor, true);
+
+  static void setChangeMonitor(bool value) => SPUtils.prefs?.setBool(_keyChangeMonitor, value);
+
+  static const String _keyEnergySaver = 'webdav_energy_saver';
+
+  /// 低电量模式（iOS 低电量 / Android 省电）时，自动缓存、更新检查、音频体检
+  /// 这类后台批量网络活动自动让路；手动操作不受影响。默认开。
+  static bool get energySaver => _flag(_keyEnergySaver, true);
+
+  static void setEnergySaver(bool value) => SPUtils.prefs?.setBool(_keyEnergySaver, value);
+
+  static const String _keyAutoBackup = 'webdav_auto_backup';
+
+  /// 暂停播放后自动把进度备份到书库根目录（一天最多一次，只在自动下载放行的
+  /// 网络下传）。手动「备份到服务器」不受这个开关限制。默认开。
+  static bool get autoBackup => _flag(_keyAutoBackup, true);
+
+  static void setAutoBackup(bool value) => SPUtils.prefs?.setBool(_keyAutoBackup, value);
+
+  // ------------------------------------------------------------ 按集号重排
+
+  static const String _keyEpisodeSort = 'webdav_episode_sort_';
+
+  /// 某本书的「按集号重排播放顺序」开关（只影响本次播放清单的顺序，缓存/离线
+  /// 重建的排序规则不动）。按书记忆，按书库隔离。
+  static bool episodeSortOf(String bookPath, {required String scopeKey}) =>
+      SPUtils.prefs?.getBool('$_keyEpisodeSort$scopeKey${WebDavApi.djb2Hex(bookPath)}') ?? false;
+
+  static Future<void> setEpisodeSort(String bookPath, bool value, {required String scopeKey}) async {
+    await SPUtils.prefs?.setBool('$_keyEpisodeSort$scopeKey${WebDavApi.djb2Hex(bookPath)}', value);
+  }
+
 
   // ------------------------------------------------------ 睡前自动定时
 

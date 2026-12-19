@@ -1,3 +1,4 @@
+import 'package:echoread/business/webdav/webdav_backup_page.dart';
 import 'package:echoread/business/webdav/webdav_cache_manage_page.dart';
 import 'package:echoread/business/webdav/webdav_config_page.dart';
 import 'package:echoread/business/webdav/webdav_duplicates_page.dart';
@@ -100,13 +101,20 @@ class WebDavSettingsPage extends StatelessWidget {
                   subtitle: 'webdav.duplicates_check_sub'.tr(),
                   onTap: () => Get.to<void>(() => const WebDavDuplicatesPage()),
                 ),
+                _divider(context),
+                AppNavRow(
+                  icon: Icons.cloud_sync_outlined,
+                  title: 'webdav.backup_title'.tr(),
+                  subtitle: 'webdav.backup_sub'.tr(),
+                  onTap: () => Get.to<void>(() => const WebDavBackupPage()),
+                ),
               ],
             ),
           ),
           const SizedBox(height: 20),
           Center(
             child: Text(
-              'webdav.version_build'.tr(namedArgs: {'version': '1.1.0', 'build': build}),
+              'webdav.version_build'.tr(namedArgs: {'version': '1.2.4', 'build': build}),
               style: TextStyle(fontSize: 12, color: AppUi.textTertiary(context)),
             ),
           ),

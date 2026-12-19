@@ -1,5 +1,8 @@
 # Tasks: 全应用 UI 参考 ssts 风格改造（深色珊瑚）
 
+> **SUPERSEDED（2026-12-19）**：书架纵向书行相关任务已由
+> `spec/playback-integrity-shelf-grid/`（书架 3 列网格）取代。本文件仅作历史记录。
+
 **Input**: Design documents from `spec/app-ui-restyle/`
 **Prerequisites**: `spec.md`（US1-US8 / FR-001~018）、`plan.md`（D1-D14）
 **项目根**: `C:\Users\Administrator\Downloads\ipa_analysis\webdav_work\app_src`（Flutter 3.50.3，本地 SDK `C:\Users\Administrator\fl\flutter`）

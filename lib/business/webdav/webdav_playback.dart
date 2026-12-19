@@ -595,7 +595,6 @@ class WebDavPlayback {
       index = clamped.index;
       position = clamped.position;
 
-      final auth = WebDavApi(config).authHeaders;
       final scopeKey = WebDavApi(config).scopeKey;
       final meta = WebDavMetadata.display(bookPath, bookName);
       final title = meta.title.isNotEmpty ? meta.title : bookName;
@@ -603,10 +602,29 @@ class WebDavPlayback {
       final metaCover = meta.coverUrl;
       final savedCoverHref = metaCover.isNotEmpty ? WebDavStore.noCover : (WebDavStore.loadCoverHref(bookPath) ?? WebDavStore.noCover);
       final hasDavCover = savedCoverHref != WebDavStore.noCover;
-      final artUri = metaCover.isNotEmpty
-          ? Uri.tryParse(metaCover)
-          : (hasDavCover ? config.uriFor(savedCoverHref) : null);
-      final coverNeedsAuth = metaCover.isEmpty && hasDavCover;
+      // 封面优先级：用户自定义 > 刮削（公开图床）> 书目录（只用本地安全缓存）。
+      // 绝不把 WebDAV 认证头交给通知栏/Image 的图片加载器：它们会跟随跨域重定向
+      // 并继续把 Authorization 发出去，等于把账号密码送给第三方（与音频源的
+      // 安全重定向是同一个必须守住的边界）。书目录封面由 BookCover 走
+      // WebDavApi.downloadBytes（同源才带认证）落到本地缓存，这里只读本地文件。
+      final customCoverPath = WebDavStore.customCoverVersionOf(bookPath, scopeKey: scopeKey) > 0
+          ? await WebDavStore.loadCustomCover(bookPath, scopeKey: scopeKey)
+          : null;
+      Uri? artUri;
+      Map<String, String>? artHeaders;
+      if (customCoverPath != null) {
+        artUri = Uri.file(customCoverPath);
+      } else if (metaCover.isNotEmpty) {
+        // 刮削封面只接受网络图片：file/content 等协议不交给通知栏的图片加载器。
+        final parsed = Uri.tryParse(metaCover);
+        if (parsed != null && (parsed.scheme == 'http' || parsed.scheme == 'https')) {
+          artUri = parsed;
+          artHeaders = WebDavMetadata.coverHeaders(metaCover);
+        }
+      } else if (hasDavCover) {
+        final localCover = await WebDavCacheManager.cachedCoverFile(savedCoverHref, scopeKey: scopeKey);
+        if (localCover != null) artUri = Uri.file(localCover.path);
+      }
 
       final cachedDir = await WebDavCacheManager.existingBookDir(bookPath, scopeKey: scopeKey);
       final cached = cachedDir == null
@@ -646,7 +664,7 @@ class WebDavPlayback {
           album: privacy ? 'EchoRead' : title,
           artist: privacy ? '' : author,
           artUri: privacy ? null : artUri,
-          artHeaders: privacy ? null : (coverNeedsAuth ? auth : WebDavMetadata.coverHeaders(metaCover)),
+          artHeaders: privacy ? null : artHeaders,
           extras: {
             'sourceType': sourceType,
             'webdavBookPath': bookPath,
@@ -658,8 +676,10 @@ class WebDavPlayback {
             'webdavFilePath': relPath,
             'webdavIsLocal': isLocal,
             'webdavPartial': partialList,
+            'webdavPrivacy': privacy,
             'webdavCoverUrl': artUri?.toString() ?? '',
-            'webdavCoverAuth': coverNeedsAuth,
+            // 封面认证头已不再交给通知栏/图片加载器，这里恒为 false（保留字段兼容旧读取方）。
+            'webdavCoverAuth': false,
           },
         );
         final AudioSource source;

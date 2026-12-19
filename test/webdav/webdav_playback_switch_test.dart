@@ -3,10 +3,13 @@ import 'dart:io';
 
 import 'package:echoread/business/utils/player_utils.dart';
 import 'package:echoread/business/utils/sp_utils.dart';
+import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
+import 'package:echoread/business/webdav/webdav_metadata.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
 import 'package:echoread/business/webdav/webdav_network.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
+import 'package:echoread/business/webdav/webdav_store.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 // 测试要造一个假的音频平台，接口类型来自 just_audio 的传递依赖；不为一个测试改锁文件。
@@ -87,8 +90,31 @@ void main() {
     expect(WebDavPlayback.nowPlaying()?.bookPath, bookB);
   });
 
-  test('快速 A→B→C：只有 C 生效，A/B 的迟到结果不覆盖', () async {
-    final a = play(bookA);
+  test('通知栏封面不携带 WebDAV 认证头：没有本地缓存时宁可不显示', () async {
+    final scope = WebDavApi(config).scopeKey;
+    WebDavStore.saveCoverHref(bookA, '/dav/A/cover.jpg', scopeKey: scope);
+    expect(await play(bookA), WebDavPlayResult.ok);
+    final noCache = WebDavPlayback.currentItem!;
+    expect(noCache.artUri, isNull, reason: '书目录封面未缓存时不把带认证的 URL 交给通知栏');
+    expect(noCache.artHeaders, isNull);
+
+    WebDavMetadata.save(
+      bookA,
+      const WebDavMeta(
+        title: 'A',
+        author: '',
+        description: '',
+        coverUrl: 'https://img3.doubanio.com/view/subject/l/public/s1.jpg',
+      ),
+    );
+    expect(await play(bookA), WebDavPlayResult.ok);
+    final publicCover = WebDavPlayback.currentItem!;
+    expect(publicCover.artUri.toString(), contains('doubanio.com'));
+    expect(publicCover.artHeaders?.containsKey('Authorization'), isFalse,
+        reason: '公开图床只带 Referer，绝不能带 Basic Auth');
+  });
+
+  test('快速 A→B→C：只有 C 生效，A/B 的迟到结果不覆盖', () async {    final a = play(bookA);
     final b = play(bookB);
     final c = play(bookC);
     final results = await Future.wait([a, b, c]);

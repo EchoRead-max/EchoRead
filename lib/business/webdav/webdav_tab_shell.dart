@@ -1,4 +1,5 @@
 import 'package:echoread/business/webdav/webdav_cache_manage_page.dart';
+import 'package:echoread/business/webdav/webdav_change_watcher.dart';
 import 'package:echoread/business/webdav/webdav_history_page.dart';
 import 'package:echoread/business/webdav/webdav_library_page.dart';
 import 'package:echoread/business/webdav/webdav_models.dart';
@@ -59,11 +60,15 @@ class _WebDavTabShellState extends State<WebDavTabShell> {
       },
       child: Scaffold(
         backgroundColor: AppUi.pageBackground(context),
-        body: IndexedStack(
-          index: _index,
-          children: [
-            for (var i = 0; i < 5; i++) _pages[i] ?? const SizedBox.shrink(),
-          ],
+        // 服务器上的更新（新的一集、新书）：后台查到就挂在内容上方一条横幅。
+        body: WebDavChangeWatcher(
+          config: widget.config,
+          child: IndexedStack(
+            index: _index,
+            children: [
+              for (var i = 0; i < 5; i++) _pages[i] ?? const SizedBox.shrink(),
+            ],
+          ),
         ),
         bottomNavigationBar: Column(
           mainAxisSize: MainAxisSize.min,

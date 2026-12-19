@@ -192,11 +192,14 @@ class _WebDavFolderBrowsePageState extends State<WebDavFolderBrowsePage> {
     // 这个目录已经在播放器里：直接跳到点的那一集。出错后的队列是空的，要重新载入。
     if (now != null && _isPlayingPath(_path) && now.fileCount == files.length) {
       if (player.processingState != ProcessingState.idle) {
-        await WebDavPlayback.seekTo(index);
-        PlayerUtils.startPlayback();
-        // 快速路径和下面的全新载入一样: 点了就播, 播了就进播放页。
-        if (mounted) unawaited(Get.to<void>(() => const Player()));
-        return;
+        final seeked = await WebDavPlayback.seekTo(index);
+        if (seeked) {
+          PlayerUtils.startPlayback();
+          // 快速路径和下面的全新载入一样: 点了就播, 播了就进播放页。
+          if (mounted) unawaited(Get.to<void>(() => const Player()));
+          return;
+        }
+        // seek 失败（队列已失效等）：别静默停在原地，继续走下面的全新载入。
       }
     }
     final summary = await WebDavCacheManager.cacheSummaryOf(_path, scopeKey: _scopeKey);

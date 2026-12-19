@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:echoread/business/utils/log_utils.dart';
+import 'package:echoread/business/webdav/webdav_energy_saver.dart';
 import 'package:echoread/business/webdav/webdav_prefs.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
@@ -78,6 +79,9 @@ class WebDavNetwork {
   /// 离线和「还没判断出来」一律不自动下载：unknown 状态下贸然开传，可能把整本
   /// 书跑在计费流量上。等网络检测出明确结果后，队列里的任务会自己继续。
   static bool allowsAutoDownload() {
+    // 低电量模式：自动缓存这类后台下载让路（手动缓存不受影响，见 WebDavEnergySaver）。
+    WebDavEnergySaver.ensureFresh();
+    if (WebDavEnergySaver.blocking) return false;
     switch (status.value) {
       case WebDavNetworkType.wifi:
         return true;

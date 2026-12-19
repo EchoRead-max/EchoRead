@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:echoread/business/webdav/webdav_api.dart';
 import 'package:echoread/business/webdav/webdav_douban.dart';
 import 'package:echoread/business/webdav/webdav_store.dart';
+import 'package:echoread/business/webdav/webdav_ximalaya.dart';
 
 /// 一本书的元数据：书名、作者、简介、封面，以及文件夹名里带出来的演播和标签。
 class WebDavMeta {
@@ -143,35 +144,106 @@ class WebDavMetadata {
   static final RegExp _letterOrDigit = RegExp(r'[\p{L}\p{N}]', unicode: true);
 
   /// 出版社会加在书名上的卷数标记，去掉以后再比书名。
-  static final List<RegExp> _volumeMarks = [
+  static final List<RegExp> _markedVolumeMarks = [
     // （全十册）（共四册）（套装共3册）（上册）
     RegExp(r'\s*[（(\[【]\s*(?:套装\s*)?(?:全|共)?\s*[0-9０-９一二三四五六七八九十百]+\s*(?:册|卷|部|季|集|本)\s*[）)\]】]'),
     // （上）（中）（全）
     RegExp(r'\s*[（(\[【]\s*(?:[上中下全])\s*[）)\]】]'),
     // ·壹·幸福小区
     RegExp(r'\s*[·・]\s*(?:[0-9０-９一二三四五六七八九十壹贰叁肆零〇]+|[上中下])\s*[·・].*$'),
-    // 分卷名跟在冒号后面：唐砖1：初入大唐
-    RegExp(r'\s*[：:].*$'),
-    // 结尾的卷号：求魔1、雪中悍刀行 1、这游戏也太真实了1-2
-    RegExp(r'\s*[0-9０-９]+\s*(?:[-~－]\s*[0-9０-９]+)?\s*$'),
+    // 分卷名跟在卷号后面：二号首长第一部：官场笔记。只认明写的「第 X 部」，
+    // 不砍正标题里的冒号（「重生：我的1979」砍成「重生」会贴到另一本书上）。
+    RegExp(r'\s*第\s*[0-9０-９一二三四五六七八九十百千零〇两]+\s*(?:部曲|部|季|卷|辑|篇|册)\s*[：:].*$'),
     // 三体 Ⅱ
     RegExp(r'\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]+\s*$'),
+    // 没有括号的卷 / 部 / 季：二号首长第一部、庆余年第二季、雪中悍刀行 上册
+    RegExp(r'\s*第\s*[0-9０-９一二三四五六七八九十百千零〇两]+\s*(?:部曲|部|季|卷|辑|篇|册)$'),
+    RegExp(r'\s*[上中下前后]册$'),
+    // 凡人修仙传大结局、某某全集
+    RegExp(r'\s*(?:全集|大结局|完结篇)$'),
   ];
 
-  /// 去掉书名上的卷数标记；去掉后空了就原样返回（书名本身就只是个数字）。
-  static String stripVolumeMarks(String title) {
+  /// 结尾的裸数字（卷号）：求魔1、雪中悍刀行 1、这游戏也太真实了1-2。
+  ///
+  /// 必须保证数字前面是「非数字」：`重生：我的1979` 里的 1979 是年份，不能从
+  /// 末尾一位一位地当卷号剥掉。1–3 位也避免把 4 位年份当卷号。
+  static final RegExp _bareVolumeTail = RegExp(
+    r'^(.*?\D)\s*[0-9０-９]{1,3}\s*(?:[-~－]\s*[0-9０-９]{1,3})?\s*$',
+  );
+
+  static String _stripBareVolume(String title) {
+    final match = _bareVolumeTail.firstMatch(title.trim());
+    if (match == null) return title;
+    final prefix = match.group(1)!.trimRight();
+    // 去掉后只剩数字/范围（书名本身就是「1-2」）：保持原样。
+    if (prefix.isEmpty || RegExp(r'^[0-9０-９\s\-~－]+$').hasMatch(prefix)) return title;
+    return prefix;
+  }
+
+  /// 冒号后面的副标题：采珠勿惊龙：鬼雨法螺。只用于「候选书名」归一化
+  /// （[stripVolumeMarks]）；不能拿它放宽用户书名——「重生：我的1979」砍成
+  /// 「重生」会贴到同名的另一本书上。
+  static final RegExp _candidateSubtitle = RegExp(r'\s*[：:].*$');
+
+  /// 只认卷号 / 第 X 部后面的冒号副标题，给「有作者把关」的书名放宽用：
+  /// 唐砖1：初入大唐 → 唐砖1。普通冒号副标题不动。第 1 组是冒号前的书名。
+  static final RegExp _markedSubtitle = RegExp(
+    r'^(.*(?:[0-9０-９]+|第\s*[0-9０-９一二三四五六七八九十百千零〇两]+\s*(?:部曲|部|季|卷|辑|篇|册)))\s*[：:].*$',
+  );
+
+  /// 去掉书名上的卷数标记（明写的 + 候选书名副标题 + 结尾裸数字）；去掉后空了就
+  /// 原样返回（书名本身就只是个数字）。
+  static String stripVolumeMarks(String title) =>
+      _stripBareVolume(_stripUntilStable(title, [..._markedVolumeMarks, _candidateSubtitle]));
+
+  /// 只去掉明写的卷 / 部 / 季标记，结尾的裸数字不动。
+  static String stripSequelMarks(String title) => _stripUntilStable(title, _markedVolumeMarks);
+
+  static String _stripUntilStable(String title, List<RegExp> marks) {
     var result = title.trim();
     while (true) {
-      final next = _volumeMarks.fold(result, (text, mark) => text.replaceFirst(mark, '')).trim();
+      final next = marks.fold(result, (text, mark) => text.replaceFirst(mark, '')).trim();
       if (next == result || next.isEmpty) return result;
       result = next;
     }
   }
 
+  /// 整名搜不到时的下一级书名：`二号首长第一部` → `二号首长`。豆瓣和喜马拉雅对带
+  /// 卷 / 部 / 季标记的整名常常一个结果都不给。第一项永远是原书名。
+  ///
+  /// 有作者把关时再去掉结尾的裸数字（`唐砖1` → `唐砖`）；没有作者就不去——砍掉数字
+  /// 以后很容易变成另一本书。
+  static List<String> relaxedTitles(String title, {bool guardedByAuthor = false}) {
+    var current = title.trim();
+    final out = <String>[current];
+    final noSequel = stripSequelMarks(current);
+    if (noSequel != current) {
+      out.add(noSequel);
+      current = noSequel;
+    }
+    if (guardedByAuthor) {
+      // 有作者把关才允许再放宽一级：先去卷号后的副标题（唐砖1：初入大唐 → 唐砖1），
+      // 再去结尾裸数字（唐砖1 → 唐砖）。两步分开记，别一步跳到底。
+      final subtitle = _markedSubtitle.firstMatch(current);
+      final noSubtitle = subtitle?.group(1)?.trim() ?? current;
+      if (noSubtitle.isNotEmpty && noSubtitle != current) {
+        out.add(noSubtitle);
+        current = noSubtitle;
+      }
+      final noVolume = _stripBareVolume(current);
+      if (noVolume != current) out.add(noVolume);
+    }
+    return out;
+  }
+
+  /// 两个书名写法是不是一样（不看空格、标点、全角半角）。
+  static bool sameTitle(String a, String b) => a.isNotEmpty && b.isNotEmpty && normalizeTitle(a) == normalizeTitle(b);
+
   static final WebDavMeta _nothing = WebDavMeta(title: '', author: '', description: '', coverUrl: '');
 
   /// 打开一本书时自动刮：拿文件夹名里认出来的书名去搜，书名和作者都对得上的那条直接用上。
   ///
+  /// 整名对不上、书名又带着「第一部」这类卷 / 部 / 季标记的，去掉标记再搜一次。
   /// 返回 null = 没找到（这时调用方记一笔，下次不再搜）；豆瓣没正常响应时抛出，不记。
   static Future<DoubanBook?> autoMatch(
     String bookName, {
@@ -180,7 +252,12 @@ class WebDavMetadata {
     final guess = guessFromName(bookName) ?? _nothing;
     final keyword = guess.title.isNotEmpty ? guess.title : bookName.trim();
     if (normalizeTitle(keyword).length < 2) return null;
-    return pickAutoMatch(await (search ?? DoubanApi.search)(keyword), title: keyword, author: guess.author);
+    final lookup = search ?? DoubanApi.search;
+    for (final word in relaxedTitles(keyword, guardedByAuthor: guess.author.isNotEmpty)) {
+      final hit = pickAutoMatch(await lookup(word), title: word, author: guess.author);
+      if (hit != null) return hit;
+    }
+    return null;
   }
 
   /// 自动匹配的口径，宁可漏不可错：
@@ -218,8 +295,19 @@ class WebDavMetadata {
         WebDavMeta(title: bookName.trim(), author: '', description: '', coverUrl: '');
   }
 
-  /// 去豆瓣搜书，给用户挑。网络等异常原样抛出，由面板提示。
-  static Future<List<DoubanBook>> search(String keyword) => DoubanApi.search(keyword);
+  /// 去豆瓣搜书，给用户挑。整名搜不到（书名带卷 / 部 / 季标记时常常这样）就去掉
+  /// 标记再搜一次。网络等异常原样抛出，由面板提示。
+  static Future<List<DoubanBook>> search(
+    String keyword, {
+    Future<List<DoubanBook>> Function(String keyword)? lookup,
+  }) async {
+    final base = keyword.trim();
+    if (base.isEmpty) return const [];
+    final find = lookup ?? DoubanApi.search;
+    final books = await find(base);
+    final words = relaxedTitles(base);
+    return books.isNotEmpty || words.length < 2 ? books : find(words[1]);
+  }
 
   /// 用户挑了豆瓣的一条：书名/作者/出版年/封面用豆瓣的，简介随后单独补。
   static WebDavMeta fromDouban(DoubanBook book, {WebDavMeta? fallback}) => WebDavMeta(
@@ -236,6 +324,106 @@ class WebDavMetadata {
 
   /// 豆瓣的封面要带 Referer 才能加载。
   static Map<String, String>? coverHeaders(String url) => DoubanApi.headersForCover(url);
+
+  // ------------------------------------------------------------ 有声书专辑（喜马拉雅）
+
+  /// 豆瓣对不上时用：专辑标题里必须有一段（不看卷 / 部 / 季标记）正好是书名，才算
+  /// 同一本书。专辑标题是拿「｜」「【】」拼了很多宣传词的，「首长红人|仕途升迁|
+  /// 二号首长大秘」只是提到了书名，不算。
+  static XimalayaAlbum? pickAutoAlbum(List<XimalayaAlbum> albums, {required String title}) {
+    final key = normalizeTitle(stripSequelMarks(title));
+    if (key.length < 2) return null;
+    for (final album in albums) {
+      if (!album.hasCover) continue;
+      for (final segment in _titleSegments(album.title)) {
+        if (normalizeTitle(stripSequelMarks(segment)) == key) return album;
+      }
+    }
+    return null;
+  }
+
+  /// 专辑标题按「｜」「【】」这些拼接触发的分隔符切开。
+  ///
+  /// 刻意不按空格、冒号、斜杠、连字符切：`三体-黑暗森林`、`三体：黑暗森林`、
+  /// `三体 黑暗森林` 都是第二部，切出「三体」会把它们错认成第一部。
+  static final RegExp _segmentSplit = RegExp(r'[｜|丨\[\]【】《》「」『』（）()·・_,，、;；]+');
+
+  static Iterable<String> _titleSegments(String title) =>
+      title.split(_segmentSplit).where((segment) => segment.trim().isNotEmpty);
+
+  /// 豆瓣没有这本书（多半是有声书才有的名字）时，去喜马拉雅找同名专辑，只拿来补
+  /// 封面和简介。返回 null = 没找到；喜马拉雅没正常响应时抛出，不记。
+  static Future<XimalayaAlbum?> autoMatchAlbum(
+    String bookName, {
+    Future<List<XimalayaAlbum>> Function(String keyword)? search,
+  }) async {
+    final guess = guessFromName(bookName) ?? _nothing;
+    final keyword = guess.title.isNotEmpty ? guess.title : bookName.trim();
+    if (normalizeTitle(keyword).length < 2) return null;
+    final lookup = search ?? XimalayaApi.search;
+    for (final word in relaxedTitles(keyword)) {
+      final hit = pickAutoAlbum(await lookup(word), title: keyword);
+      if (hit != null) return hit;
+    }
+    return null;
+  }
+
+  /// 去喜马拉雅搜专辑，给用户挑。这个接口匹配很死板，名字差一点就搜不到：整名
+  /// 搜不到就去掉卷 / 部 / 季标记再搜一次。结果不做自动取舍。
+  static Future<List<XimalayaAlbum>> searchAlbums(
+    String keyword, {
+    Future<List<XimalayaAlbum>> Function(String keyword)? lookup,
+  }) async {
+    final base = keyword.trim();
+    if (base.isEmpty) return const [];
+    final find = lookup ?? XimalayaApi.search;
+    final albums = await find(base);
+    final words = relaxedTitles(base);
+    return albums.isNotEmpty || words.length < 2 ? albums : find(words[1]);
+  }
+
+  /// 自动刮削的两级兜底：豆瓣 → 喜马拉雅。任一源异常不让整条链断掉，另一个源
+  /// 仍然要试；[failed] 为 true 表示至少一个源没正常响应（调用方不能记「搜过没找到」）。
+  static Future<({DoubanBook? hit, XimalayaAlbum? album, bool failed})> autoMatchAny(
+    String bookName, {
+    Future<DoubanBook?> Function(String bookName)? doubanMatch,
+    Future<XimalayaAlbum?> Function(String bookName)? albumMatch,
+  }) async {
+    var failed = false;
+    DoubanBook? hit;
+    try {
+      hit = await (doubanMatch ?? autoMatch)(bookName);
+    } catch (_) {
+      failed = true;
+    }
+    if (hit != null) return (hit: hit, album: null, failed: failed);
+    XimalayaAlbum? album;
+    try {
+      album = await (albumMatch ?? autoMatchAlbum)(bookName);
+    } catch (_) {
+      failed = true;
+    }
+    return (hit: null, album: album, failed: failed);
+  }
+
+  /// 喜马拉雅专辑 → 元数据：书名、作者、标签沿用 [fallback] 里的，换封面、补简介。
+  ///
+  /// [withNarrator]：用户亲手挑的就是这个版本，主播当演播带上；自动匹配不乱猜。
+  static Future<WebDavMeta> fromXimalaya(
+    XimalayaAlbum album, {
+    required WebDavMeta fallback,
+    bool withNarrator = false,
+    Future<String> Function(String albumId)? fetchIntro,
+  }) async {
+    var intro = await (fetchIntro ?? XimalayaApi.fetchIntro)(album.albumId);
+    // 详情页没给完整简介：退回搜索结果里那一小段。
+    if (intro.isEmpty) intro = album.intro;
+    return fallback.copyWith(
+      description: intro,
+      coverUrl: album.hasCover ? album.coverUrl : fallback.coverUrl,
+      narrator: withNarrator && album.anchor.isNotEmpty ? album.anchor : fallback.narrator,
+    );
+  }
 
   // ------------------------------------------------------------ 从名字认
 

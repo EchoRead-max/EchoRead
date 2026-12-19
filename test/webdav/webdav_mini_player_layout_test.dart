@@ -163,6 +163,27 @@ void main() {
     expect(mini.height, lessThan(120), reason: '状态刷新后迷你播放条被撑高了');
     expect(find.text('测试书').hitTestable(), findsWidgets, reason: '书名被遮挡，点不到');
   });
+
+  testWidgets('隐私模式：迷你播放条显示「播放中」，不显示 App 名', (tester) async {
+    usePhoneSize(tester);
+    await tester.runAsync(() async {
+      await player.setAudioSources([
+        AudioSource.uri(
+          Uri.parse('https://example.com/book/01.mp3'),
+          tag: const MediaItem(
+            id: 'ep1',
+            album: 'EchoRead',
+            title: '♪ 1/10',
+            extras: {'webdavPrivacy': true},
+          ),
+        ),
+      ]);
+    });
+    await pumpApp(tester);
+
+    expect(find.text('webdav.now_playing'), findsOneWidget);
+    expect(find.text('EchoRead'), findsNothing, reason: '迷你播放条不能显示 App 品牌名');
+  });
 }
 
 // ------------------------------------------------------------------ 假音频平台

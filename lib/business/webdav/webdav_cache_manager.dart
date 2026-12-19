@@ -1036,7 +1036,10 @@ class WebDavCacheManager {
       if (!await root.exists()) return result;
       await for (final entity in root.list(followLinks: false)) {
         if (entity is! Directory) continue;
-        if (_isScopeDirName(_baseName(entity.path))) {
+        final name = _baseName(entity.path);
+        // 封面目录和书目录都平铺在缓存根下：它不是一本书，不能列出、不能算音频缓存。
+        if (name == _coversDirName) continue;
+        if (_isScopeDirName(name)) {
           await for (final child in entity.list(followLinks: false)) {
             if (child is Directory) dirs.add(child);
           }

@@ -160,4 +160,21 @@ void main() {
     final otherScope = WebDavApi(config(host: 'other.com')).scopeKey;
     expect(await WebDavCacheManager.existingBookDir('/book', scopeKey: otherScope), isNull);
   });
+
+  test('封面目录不会被当成一本已缓存的书，也不算进音频缓存', () async {
+    final root = await WebDavCacheManager.cacheRoot();
+    await createBookDir(root.path, '/book', '书名', ['01.mp3']);
+    final covers = File('${root.path}/webdav_covers/cover.img');
+    await covers.parent.create(recursive: true);
+    await covers.writeAsBytes([1, 2, 3, 4, 5]);
+
+    final books = await WebDavCacheManager.listCachedBooks();
+    expect(books, hasLength(1), reason: 'webdav_covers 不是书目录');
+    expect(books.single.bookPath, '/book');
+    expect(books.single.bookName, '书名');
+
+    final audio = await WebDavCacheManager.audioCacheBytes();
+    final total = await WebDavCacheManager.totalCacheBytes();
+    expect(total - audio, greaterThanOrEqualTo(5), reason: '封面属于系统缓存，不是音频缓存');
+  });
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:echoread/business/events/play_button_state.dart';
 import 'package:echoread/main.dart';
@@ -37,6 +38,9 @@ class _AnimatedPlayButtonState extends State<AnimatedPlayButton> with TickerProv
 
     _updateCoverRotationState();
 
+    final initialTag = player.sequenceState.currentSource?.tag;
+    if (initialTag is MediaItem) coverArt = _coverOf(initialTag);
+
     _indexStreamSubscription = player.currentIndexStream.listen((index) {
       if (index != null && index < player.sequence.length) {
         final audioSource = player.sequence[index];
@@ -45,8 +49,9 @@ class _AnimatedPlayButtonState extends State<AnimatedPlayButton> with TickerProv
         if (tag is MediaItem && tag.artUri != null) {
           if (mounted) {
             setState(() {
-              // WebDAV 上的封面要带认证头才取得到。
-              coverArt = Image.network(tag.artUri!.toString(), headers: tag.artHeaders, cacheWidth: 256);
+              // 封面要么是公开图床（带 Referer），要么是本地安全缓存文件；
+              // 认证头不会出现在 MediaItem.artHeaders 里（见 WebDavPlayback._load）。
+              coverArt = _coverOf(tag);
             });
             // 封面是这一拍才拿到的：之前按「没有封面」停下的旋转要重新启动。
             _updateCoverRotationState();
@@ -68,6 +73,16 @@ class _AnimatedPlayButtonState extends State<AnimatedPlayButton> with TickerProv
         }
       }
     });
+  }
+
+  /// 本地缓存封面直接读文件；公开图床走网络。两者都不带 WebDAV 认证头。
+  static Widget? _coverOf(MediaItem tag) {
+    final uri = tag.artUri;
+    if (uri == null) return null;
+    if (uri.scheme == 'file') {
+      return Image.file(File.fromUri(uri), cacheWidth: 256);
+    }
+    return Image.network(uri.toString(), headers: tag.artHeaders, cacheWidth: 256);
   }
 
   @override

@@ -7,6 +7,8 @@ import 'package:echoread/business/player/player.dart';
 import 'package:echoread/business/webdav/webdav_cache_manager.dart';
 import 'package:echoread/business/webdav/webdav_home_gate.dart';
 import 'package:echoread/business/webdav/webdav_playback.dart';
+import 'package:echoread/business/webdav/webdav_progress_backup.dart';
+import 'package:echoread/business/webdav/webdav_energy_saver.dart';
 import 'package:echoread/business/webdav/webdav_network.dart';
 import 'package:echoread/business/webdav/webdav_prefs.dart';
 import 'package:echoread/business/webdav/webdav_sleep_timer.dart';
@@ -98,6 +100,10 @@ void main() async {
   await WebDavStore.migrateLegacyPassword();
   AppTheme.initFromPrefs();
   await WebDavNetwork.init();
+  // 低电量模式感知：后台批量网络活动（自动缓存/更新检查/体检）据此让路。
+  unawaited(WebDavEnergySaver.init());
+  // 暂停播放后自动把进度备份到书库根目录（一天最多一次）。
+  WebDavProgressBackup.init(player);
   // 要在 prefs 就绪之后，否则读到的永远是默认倍速。
   unawaited(PlayerUtils.setSpeed(SPUtils.getPlaySpeed()));
 
