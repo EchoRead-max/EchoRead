@@ -1,0 +1,6 @@
+root = true
+
+# 统一用 UTF-8（不带 BOM）保存，避免中文注释在 Windows 编辑器里被当成 GBK 显示成乱码。
+[*]
+charset = utf-8
+end_of_line = lf
