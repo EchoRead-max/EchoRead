@@ -1,0 +1,45 @@
+EchoRead — Third-Party Notices and Design Acknowledgements
+=========================================================
+
+EchoRead is a local-first audiobook player connecting to user-owned WebDAV servers
+and Baidu Netdisk via their official interfaces.
+
+1. Open-source packages used by EchoRead
+---------------------------------------
+EchoRead builds on the Flutter / Dart ecosystem. Each package below remains under
+its own license; full license texts ship with the respective packages:
+
+- Flutter and Dart SDK components (BSD 3-Clause, Google)
+- audio_service and just_audio by Ryan Heise (Apache License 2.0)
+  - On Android, playback uses com.ryanheise.audioservice.AudioService and
+    MediaButtonReceiver.
+- easy_localization (MIT), shared_preferences (BSD 3-Clause),
+  http (BSD 3-Clause), crypto (BSD 3-Clause), path_provider (BSD 3-Clause),
+  flutter_secure_storage (BSD 3-Clause), event_bus (MIT), sqflite (BSD 2-Clause).
+
+2. Design and UX acknowledgements (inspiration only, unless stated otherwise)
+----------------------------------------------------------------------------
+During product design and reliability reviews, EchoRead studied publicly available
+ideas, UX conventions and failure-handling approaches from the following audiobook
+and file-listing projects:
+
+- BookPlayer        — open-source audiobook player interaction and bookmark concepts
+- Voice             — Material audiobook library browsing and playback ergonomics
+- Pocket Casts      — playback skip / silence handling and episode queue UX patterns
+- Storii            — self-hosted audiobook client concepts; download transfer
+                      resilience ideas (backoff with persisted partial files,
+                      real on-disk byte offset resumption) reviewed in baidu_cache_manager
+- OpenList          — multi-storage WebDAV / file indexing conventions
+- Listora           — audiobook organization and metadata ideas
+- 聆云 (LingYun)     — Chinese audiobook listening workflow ideas
+
+Licensing boundary statement regarding Listora:
+Listora is distributed under the GNU General Public License v3.0 (GPL-3.0).
+EchoRead referenced **ideas, interaction patterns and feature concepts only** from
+Listora; **no Listora source code is copied, translated or derived verbatim into
+EchoRead**. This file is an attribution of inspiration and does not relicense any
+third-party project, nor does EchoRead distribute any third-party media content.
+
+All third-party project names and trademarks belong to their respective owners.
+If you believe any attribution or code attribution needs adjustment, please open an
+issue in the EchoRead repository.
